@@ -1179,6 +1179,9 @@ def main() -> None:
         output_dirs = os.environ.get("OUTPUT_DIRS", "/music").strip().split()
         output_dirs = [Path(d).expanduser().resolve() for d in output_dirs]
 
+        # yt-dlp version
+        print(f"yt-dlp version: {yt_dlp.version.__version__}")
+
         for output_root in output_dirs:
             if not output_root.exists():
                 print(f"Output directory does not exist: {output_root}. Skipping.", file=sys.stderr)
