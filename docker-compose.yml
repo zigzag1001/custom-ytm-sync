@@ -1,9 +1,40 @@
+# Single Compose file for the bgutil PO-token provider and the ytm-sync worker.
+#
+# Start the long-running provider once (or let `run` start it via depends_on):
+#   docker compose up -d bgutil-provider
+#
+# Both scheduled jobs use the same image/service; only the command differs:
+#   docker compose run --rm ytm-sync sync       # downloader / maintenance pass
+#   docker compose run --rm ytm-sync control    # Navidrome spoticheck/del job
+#
+# This file works standalone; the old docker-compose.cron.yml and
+# docker-compose.cron_2.yml overlays are no longer needed.
 services:
   bgutil-provider:
     image: brainicism/bgutil-ytdlp-pot-provider
     restart: unless-stopped
     networks:
       - caddy_network
+
+  ytm-sync:
+    build:
+      context: ./
+    env_file: .env
+    volumes:
+      - ./src:/app/src:ro
+      - ./.env:/app/.env:ro
+      - /mnt/omv/storage/music/audio/org/:/music
+      - /mnt/omv/storage/users/emma/music/:/emma_music
+    depends_on:
+      - bgutil-provider
+    networks:
+      - caddy_network
+    user: "1000:1000"
+    restart: "no"
+    # Appended to the image ENTRYPOINT (ytm-sync); `run ... control` replaces
+    # this with ["control"], yielding `ytm-sync control`.
+    command: ["sync"]
+
 networks:
   caddy_network:
     external: true

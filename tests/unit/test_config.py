@@ -289,6 +289,8 @@ def test_retry_and_tool_settings_validation(tmp_path: Path) -> None:
         "YTM_SYNC_UNAVAILABLE_RECHECK_DAYS": "30",
         "YTM_SYNC_FFMPEG": "/opt/ffmpeg",
         "YTM_SYNC_RSGAIN": "/opt/rsgain",
+        "YTM_SYNC_REPLAYGAIN_MODE": "full",
+        "YTM_SYNC_REPLAYGAIN_BATCH_SIZE": "25",
     }
     s = parse_settings(env)
     assert s.retry.max_attempts == 4
@@ -298,12 +300,21 @@ def test_retry_and_tool_settings_validation(tmp_path: Path) -> None:
     assert s.retry.unavailable_recheck_days == 30
     assert s.tools.ffmpeg == "/opt/ffmpeg"
     assert s.tools.rsgain == "/opt/rsgain"
+    assert s.tools.replaygain_mode == "full"
+    assert s.tools.replaygain_batch_size == 25
+    # Incremental ReplayGain is the default; values are case-insensitive.
+    assert parse_settings({"OUTPUT_DIRS": str(tmp_path)}).tools.replaygain_mode == "incremental"
+    assert parse_settings({"OUTPUT_DIRS": str(tmp_path)}).tools.replaygain_batch_size == 50
+    assert parse_settings({"YTM_SYNC_REPLAYGAIN_MODE": "OFF"}).tools.replaygain_mode == "off"
     for bad in (
         {"YTM_SYNC_RETRY_MAX_ATTEMPTS": "0"},
         {"YTM_SYNC_RETRY_BASE_SECONDS": "20", "YTM_SYNC_RETRY_MAX_SECONDS": "10"},
         {"YTM_SYNC_RETRY_JITTER": "2"},
         {"YTM_SYNC_UNAVAILABLE_RECHECK_DAYS": "-1"},
         {"YTM_SYNC_RETRY_MAX_ATTEMPTS": "abc"},
+        {"YTM_SYNC_REPLAYGAIN_MODE": "sometimes"},
+        {"YTM_SYNC_REPLAYGAIN_BATCH_SIZE": "0"},
+        {"YTM_SYNC_REPLAYGAIN_BATCH_SIZE": "1001"},
     ):
         with pytest.raises(ConfigError):
             parse_settings({"OUTPUT_DIRS": str(tmp_path), **bad})

@@ -157,7 +157,7 @@ def test_service_readonly_plans_downloads_and_playlists_without_touching_tree(
     assert yt.attempts == {}
     assert fx.encoder.calls == []
     assert fx.tagger.calls == []
-    assert fx.rsgain.calls == []
+    assert fx.rsgain.full_calls == [] and fx.rsgain.file_calls == []
     assert fx.notifier.calls == []
     assert fx.artwork_resolver.calls == []
     assert fx.musicbrainz.calls == []
@@ -200,6 +200,9 @@ def test_service_readonly_plans_downloads_and_playlists_without_touching_tree(
     assert playlist_write.path == "playlists/Preview Mix.m3u8"
     assert playlist_write.action == "write"
     assert [w.action for w in by_kind["replaygain"]] == ["run"]
+    replaygain_write = by_kind["replaygain"][0]
+    assert Path(replaygain_write.path) == settings.roots[0]
+    assert "custom on 2 file(s): 2 new, 0 changed; 0 up to date" in replaygain_write.detail
     assert [w.action for w in by_kind["run_record"]] == ["create"]
     assert "state" in {w.kind for w in writes}
 
@@ -224,12 +227,25 @@ def test_service_readonly_plans_downloads_and_playlists_without_touching_tree(
     assert "../Artist A/Album A/Artist A - Existing.opus" in playlist["unified_diff"]
     assert "#EXTM3U" in playlist["unified_diff"]
 
-    # Maintenance is reported as would-run; integrity check ran read-only.
+    # Maintenance is reported as would-run: the legacy tree has two audio files
+    # (the tracked legacy Opus and an untracked foreign .opus) and no ledger, so
+    # both are new incremental candidates.  Nothing was invoked and no ledger
+    # row was persisted; the integrity check ran read-only.
     assert root_result.maintenance.replaygain == "would_run"
+    assert root_result.maintenance.replaygain_mode == "incremental"
+    assert root_result.maintenance.replaygain_total_files == 2
+    assert root_result.maintenance.replaygain_candidates == 2
+    assert root_result.maintenance.replaygain_new_files == 2
+    assert root_result.maintenance.replaygain_changed_files == 0
+    assert root_result.maintenance.replaygain_processed == 0
+    assert root_result.maintenance.replaygain_failed_files == 0
+    assert root_result.maintenance.replaygain_pruned == 0
+    assert root_result.maintenance.replaygain_error == ""
     assert root_result.maintenance.integrity == "ok"
     assert root_result.maintenance.reconciled is True
     notes = "\n".join(root_result.maintenance.notes)
     assert "legacy migration preview: 5 archive entries" in notes
+    assert "would run ReplayGain on 2 file(s): 2 new, 0 changed; 0 up to date" in notes
     # The unsafe legacy path and the untracked unreadable file are reported.
     assert "untracked" not in root_result.errors
 
@@ -394,7 +410,7 @@ def test_readonly_existing_state_db_is_byte_stable_and_simulation_is_discarded(
     yt = seed.fakes.ytmusic
     yt.sources[seed.url] = new_listing
     fx = seed.fakes
-    fx.rsgain.calls.clear()
+    fx.rsgain.reset()
     fx.notifier.calls.clear()
     fx.encoder.calls.clear()
     fx.tagger.calls.clear()
@@ -420,7 +436,7 @@ def test_readonly_existing_state_db_is_byte_stable_and_simulation_is_discarded(
     # No external mutations were attempted.
     assert yt.inspect_calls == [seed.url]
     assert yt.download_calls == []
-    assert fx.rsgain.calls == []
+    assert fx.rsgain.full_calls == [] and fx.rsgain.file_calls == []
     assert fx.notifier.calls == []
     assert fx.encoder.calls == []
     assert fx.tagger.calls == []
@@ -453,9 +469,24 @@ def test_readonly_existing_state_db_is_byte_stable_and_simulation_is_discarded(
     assert kinds.count("log") == 2
     assert kinds.count("download") == 1
     assert kinds.count("playlist") == 1
-    assert kinds.count("replaygain") == 1
+    # The seed pass recorded a ledger covering both existing audio files, so
+    # this read-only pass has zero ReplayGain candidates: up to date, no call,
+    # no replaygain planned write.
+    assert kinds.count("replaygain") == 0
     assert kinds.count("run_record") == 1
     assert any(w.kind == "playlist" and w.action == "update" for w in root_result.planned_writes)
+    assert root_result.maintenance.replaygain == "ok"
+    assert root_result.maintenance.replaygain_mode == "incremental"
+    assert root_result.maintenance.replaygain_total_files == 2
+    assert root_result.maintenance.replaygain_candidates == 0
+    assert root_result.maintenance.replaygain_new_files == 0
+    assert root_result.maintenance.replaygain_changed_files == 0
+    assert root_result.maintenance.replaygain_processed == 0
+    assert root_result.maintenance.replaygain_failed_files == 0
+    assert root_result.maintenance.replaygain_pruned == 0
+    assert "ReplayGain up to date: 2 file(s) tracked, 0 to scan" in "\n".join(
+        root_result.maintenance.notes
+    )
 
     # DB, WAL/SHM sidecars, playlist and logs are byte-identical; no sidecar created.
     state_keys_after = sorted(
@@ -476,6 +507,10 @@ def test_readonly_existing_state_db_is_byte_stable_and_simulation_is_discarded(
         assert source is not None
         assert [m.video_id for m in store.get_source_members(source.id)] == ["V1", "V2"]
         assert store.count_pending_sync_requests() == 0
+        # The persisted ledger covers exactly the two audio files on disk.
+        assert [r.relative_path for r in store.list_replaygain_files()] == sorted(
+            [seed.paths["V1"], seed.paths["V2"]]
+        )
     assert snapshot_diff(before, snapshot_tree(root)) == {}
 
 
@@ -495,7 +530,7 @@ def test_readonly_fails_closed_when_a_live_writer_leaves_a_nonempty_wal(
     )
     assert seed.result.exit_code == EXIT_OK, seed.result.roots[0].to_dict()
     fx = seed.fakes
-    fx.rsgain.calls.clear()
+    fx.rsgain.reset()
     fx.notifier.calls.clear()
     fx.encoder.calls.clear()
     fx.tagger.calls.clear()
@@ -544,7 +579,7 @@ def test_readonly_fails_closed_when_a_live_writer_leaves_a_nonempty_wal(
         assert root_result.notifications == []
         assert fx.ytmusic.inspect_calls == []
         assert fx.ytmusic.download_calls == []
-        assert fx.rsgain.calls == []
+        assert fx.rsgain.full_calls == [] and fx.rsgain.file_calls == []
         assert fx.notifier.calls == []
         assert fx.encoder.calls == []
         assert fx.tagger.calls == []
@@ -585,7 +620,7 @@ def test_readonly_control_only_plans_would_delete_and_would_clear(tmp_path: Path
         [("V1", "First Song"), ("V2", "Second Song"), ("V3", "Third Song")],
     )
     fx = seed.fakes
-    fx.rsgain.calls.clear()
+    fx.rsgain.reset()
     fx.notifier.calls.clear()
     fx.encoder.calls.clear()
     fx.tagger.calls.clear()
@@ -634,7 +669,7 @@ def test_readonly_control_only_plans_would_delete_and_would_clear(tmp_path: Path
     assert subsonic.remove_calls == []
     assert sorted(subsonic.get_playlist_calls) == ["del1", "sp1"]
     assert fx.notifier.calls == []
-    assert fx.rsgain.calls == []
+    assert fx.rsgain.full_calls == [] and fx.rsgain.file_calls == []
     assert fx.encoder.calls == []
     assert fx.tagger.calls == []
     assert yt.download_calls == []
@@ -667,6 +702,12 @@ def test_readonly_control_only_plans_would_delete_and_would_clear(tmp_path: Path
     assert sync_outcomes["V3"].outcome is OutcomeKind.WOULD_DOWNLOAD
     assert sync_outcomes["V1"].outcome is OutcomeKind.SKIPPED
     assert sync_outcomes["V2"].outcome is OutcomeKind.SKIPPED
+    ro_sync_maintenance = result.sync_result.roots[0].maintenance
+    assert ro_sync_maintenance.replaygain == "ok"  # ledger covers the two files on disk
+    assert ro_sync_maintenance.replaygain_mode == "incremental"
+    assert ro_sync_maintenance.replaygain_total_files == 2
+    assert ro_sync_maintenance.replaygain_candidates == 0
+    assert "replaygain" not in [w.kind for w in result.sync_result.roots[0].planned_writes]
 
     # No notification was actually sent; planned ones are explicitly suppressed.
     assert result.notifications  # a read-only summary entry is reported...

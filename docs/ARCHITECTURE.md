@@ -27,14 +27,14 @@ src/ytm_sync/
     audio.py           ffmpeg Opus encode, mutagen tag/read/validate
     artwork.py         Cover Art Archive + cropped YouTube thumbnail
     musicbrainz.py     rate-limited MusicBrainz client (search + release-group tags)
-    rsgain.py          `rsgain easy -p no_album -S root` wrapper
+    rsgain.py          full-root `rsgain easy ...` + explicit-file `rsgain custom ...` wrapper
     subsonic.py        Navidrome/Subsonic client: token auth, typed envelope/errors
     notifier.py        ntfy adapter (timeout, status checks, never raises)
   services/
     sync.py            per-root orchestration
     publish.py         staging -> metadata -> tag/artwork -> atomic publish -> commit
     playlists.py       derive M3U8 from snapshots + committed local files
-    maintenance.py     ReplayGain, integrity/reconciliation, backups where applicable
+    maintenance.py     incremental ReplayGain ledger (new/changed/external files), full sweeps
     controls.py        spoticheck/del workflow + pending work
     inventory.py       read-only audit / old-vs-new planner comparison
     requeue.py         explicit clear of tombstone/unavailable/failure state
@@ -287,8 +287,11 @@ working copies**: `in_memory=True`, `writable=True`, `read_only=True`; state
 methods may mutate the copy for simulation and never touch disk.  With an
 existing DB: fail closed if a non-empty `-wal` exists; open
 `file:...?mode=ro&immutable=1`, copy via `src.backup(memory_conn)`, close the
-source, verify schema version; `is_new=False` and `legacy_imported` comes from
-the copied meta.  With no/empty DB: fresh `:memory:` + schema, `is_new=True`.
+source, verify schema version; if the copied DB is an older supported schema
+(e.g. v1 without `replaygain_files`), missing migrations are applied **to the
+in-memory copy only** before validation; `is_new=False` and `legacy_imported`
+comes from the copied meta.  Newer-than-supported schemas are rejected.  With
+no/empty DB: fresh `:memory:` + schema, `is_new=True`.  Schema version is 2.
 
 Tables (all timestamps ISO UTC text, nullable fields explicit; FKs ON):
 
@@ -313,6 +316,13 @@ Tables (all timestamps ISO UTC text, nullable fields explicit; FKs ON):
   updated_at, last_error, UNIQUE(library_id, kind, dedupe_key))`
 - `publish_journal(video_id PK, relative_path, run_id, created_at,
   FK -> library_items? no: may precede item creation; keep standalone)`
+- `replaygain_files(library_id, relative_path CHECK nonempty/relative,
+  size_bytes CHECK >=0, mtime_ns, status CHECK IN ('ok','failed'), scanned_at,
+  last_error, PK(library_id, relative_path))` — per-root ReplayGain ledger,
+  independent of `local_files` so external/untracked audio is covered too.
+  Rows hold the file facts **after** the last rsgain pass; matching `ok` rows
+  are skipped, changed/failed/new files are scanned, rows for missing files
+  are pruned.
 
 Required methods (state-dev may add helpers, but keep these names):
 
@@ -361,6 +371,10 @@ delete_pending_work(work_id) -> None
 record_publish_journal(video_id, relative_path, run_id, *, now) -> None
 list_publish_journal() -> list[PublishJournalEntry]
 delete_publish_journal(video_id) -> None
+# ReplayGain ledger (schema v2)
+list_replaygain_files() -> list[ReplaygainRecord]
+get_replaygain_file(relative_path) -> ReplaygainRecord | None
+update_replaygain_files(upserts=(), *, delete_paths=(), now=None) -> None
 integrity_check() -> list[str]                               # integrity_check + foreign_key_check
 ```
 
@@ -519,7 +533,20 @@ any failure; NEVER raises into pipeline.  `read_only` runs must not call send.
 `run(root: Path, *, read_only: bool = False) -> None`; if read_only raise
 ReadOnlyViolation (or caller skips); runs `[exe, "easy", "-p", "no_album",
 "-S", str(root)]`, no shell, timeout, nonzero -> `ReplayGainError` with stderr
-tail.  Caller also skips in read-only.
+tail.  Full-root mode (`YTM_SYNC_REPLAYGAIN_MODE=full`) only.
+
+`run_files(root, files, *, skip_existing=True, read_only=False)` and
+`command_files(files, *, skip_existing=True)` implement explicit-file Custom
+mode: `[exe, "custom", "-s", "i", "-c", "p", "-l", "-18", "-q", ("-S"),
+"--", *files]`.  These flags reproduce the `no_album` Easy preset (write
+standard RG tags, no album gain, target -18 LUFS, positive clipping
+protection, default Opus/ID3v2/max-peak settings).  `skip_existing=True` maps
+to `-S` and is used for first-seen/baseline files; changed/repaired/previously
+failed files pass `skip_existing=False` so stale tags cannot cause a skip.
+Empty `files` is a no-op; read-only raises before running; nonzero/timeout ->
+`ReplayGainError` with stderr tail.  `maintenance.run_replaygain_maintenance`
+calls this only for explicit ledger misses in batches, with per-file fallback
+on batch failure.
 
 ## Services/orchestration (Lead)
 
@@ -566,8 +593,21 @@ Accounting rules:
   `<artists> – <title> [<album>]  <video_id>  → <relative_path>`.  Read-only
   leaves both untouched.  Structured run JSON under `.ytm-sync/runs/` in
   read-write; stdout in read-only (`--json` optional).
-- Maintenance: `rsgain` skipped in read-only (reported as would-run); per-root
-  failures isolated; state integrity check; reconcile.  Exit codes in
+- Maintenance: `discover_audio_files` walks all rsgain-supported audio under
+  the root (skipping `.ytm-sync`, `playlists`, hidden dirs and symlinks) and
+  plans against the `replaygain_files` ledger.  Incremental (default): only
+  new files (`skip_existing=True`) and changed/previously-failed files
+  (`skip_existing=False`) are passed to `rsgain custom`; batches follow
+  `YTM_SYNC_REPLAYGAIN_BATCH_SIZE`; batch failure retries per file; ledger rows
+  are written with post-scan facts (pruning missing files); failures stay
+  `failed` for retry and mark maintenance failed (exit 11).  No candidates =>
+  no rsgain invocation, status `ok`.  Full mode: `rsgain.run(root)`, then all
+  discovered files recorded `ok` with post-run facts and stale rows pruned;
+  failure leaves the ledger unchanged for retry.  `off` => `disabled`, no
+  calls.  Read-only never calls rsgain or writes the ledger: reports
+  `would_run` with counts when candidates exist (or any audio in full mode),
+  otherwise `ok`; planned write recorded for `would_run`.  Per-root failures
+  isolated; state integrity check; reconcile.  Exit codes in
   `exit_codes.py`.
 
 ## Testing expectations

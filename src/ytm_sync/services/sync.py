@@ -56,6 +56,7 @@ from ..models import (
     SourceRecord,
 )
 from ..timeutil import format_local_timestamp, to_iso, utc_now
+from . import maintenance as maintenance_service
 from . import playlists as playlists_service
 from .publish import PublishService, RecoveryResult
 from .reporting import (
@@ -1326,26 +1327,54 @@ def _process_root_locked(
         result.errors.append(_redact(settings, f"playlist generation failed: {exc}"))
 
     # ---- maintenance: ReplayGain + integrity + post validation -------------
-    if read_only:
-        result.maintenance.replaygain = "would_run"
-        result.planned_writes.append(
-            PlannedWrite(
-                "replaygain",
-                str(root),
-                "run",
-                f"{settings.tools.rsgain} easy -p no_album -S <root>",
-            )
+    try:
+        rg_result = maintenance_service.run_replaygain_maintenance(
+            root,
+            store,
+            adapters.rsgain,
+            mode=settings.tools.replaygain_mode,
+            read_only=read_only,
+            now=clock(),
+            batch_size=settings.tools.replaygain_batch_size,
+            redact=settings.redact,
         )
-    else:
-        try:
-            if adapters.rsgain is None:
-                raise RuntimeError("rsgain adapter is not configured")
-            adapters.rsgain.run(root)
-            result.maintenance.replaygain = "ok"
-        except Exception as exc:
+    except ReadOnlyViolation:
+        raise
+    except Exception as exc:
+        maintenance_failed = True
+        result.maintenance.replaygain = "failed"
+        result.maintenance.replaygain_mode = settings.tools.replaygain_mode
+        result.maintenance.replaygain_error = _redact(settings, exc)
+        rg_result = None
+    if rg_result is not None:
+        result.maintenance.replaygain = rg_result.status
+        result.maintenance.replaygain_mode = rg_result.mode
+        result.maintenance.replaygain_total_files = rg_result.total_files
+        result.maintenance.replaygain_candidates = rg_result.candidates
+        result.maintenance.replaygain_new_files = rg_result.new_files
+        result.maintenance.replaygain_changed_files = rg_result.changed_files
+        result.maintenance.replaygain_processed = rg_result.processed
+        result.maintenance.replaygain_failed_files = rg_result.failed_files
+        result.maintenance.replaygain_pruned = rg_result.pruned
+        result.maintenance.replaygain_error = rg_result.error
+        result.maintenance.notes.extend(rg_result.notes)
+        if rg_result.status == "failed":
             maintenance_failed = True
-            result.maintenance.replaygain = "failed"
-            result.maintenance.replaygain_error = _redact(settings, exc)
+        if read_only and rg_result.status == "would_run":
+            if rg_result.mode == maintenance_service.MODE_FULL:
+                detail = (
+                    f"{settings.tools.rsgain} easy -p no_album -S <root> "
+                    f"(full sweep; {rg_result.total_files} audio file(s))"
+                )
+            else:
+                detail = (
+                    f"{settings.tools.rsgain} custom on {rg_result.candidates} file(s): "
+                    f"{rg_result.new_files} new, {rg_result.changed_files} changed; "
+                    f"{rg_result.up_to_date} up to date"
+                )
+            result.planned_writes.append(
+                PlannedWrite("replaygain", str(root), "run", detail)
+            )
 
     try:
         issues = store.integrity_check()

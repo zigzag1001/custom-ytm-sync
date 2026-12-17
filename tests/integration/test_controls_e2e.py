@@ -96,7 +96,7 @@ def test_spoticheck_triggers_one_sync_and_clears_only_original_identities_after_
     yt.download_calls.clear()
     yt.attempts.clear()
     fx.notifier.calls.clear()
-    fx.rsgain.calls.clear()
+    fx.rsgain.reset()
     fx.encoder.calls.clear()
     fx.tagger.calls.clear()
 
@@ -225,7 +225,7 @@ def test_spoticheck_partial_sync_failure_leaves_entries_and_exits_nonzero(
     yt.attempts.clear()
     fx.sleeps.clear()
     fx.notifier.calls.clear()
-    fx.rsgain.calls.clear()
+    fx.rsgain.reset()
 
     spot_entries = [
         navidrome_entry("S-A", remote(path_a), title="Track A"),
@@ -335,7 +335,7 @@ def test_forcesync_with_spoticheck_coalesces_to_a_single_execution(tmp_path: Pat
     yt.download_calls.clear()
     yt.attempts.clear()
     fx.notifier.calls.clear()
-    fx.rsgain.calls.clear()
+    fx.rsgain.reset()
 
     subsonic = FakeSubsonic(
         {
@@ -393,7 +393,7 @@ def test_forcesync_alone_runs_exactly_one_pass_without_touching_spoticheck(
     yt.download_calls.clear()
     yt.attempts.clear()
     fx.notifier.calls.clear()
-    fx.rsgain.calls.clear()
+    fx.rsgain.reset()
 
     subsonic = FakeSubsonic({SPOT_PLAYLIST_ID: {"name": "spoticheck", "entries": []}})
     clock.advance(minutes=2)
@@ -443,7 +443,7 @@ def test_sync_already_holding_root_lock_skips_worker_and_next_run_processes_trig
     yt.download_calls.clear()
     yt.attempts.clear()
     fx.notifier.calls.clear()
-    fx.rsgain.calls.clear()
+    fx.rsgain.reset()
     fx.sleeps.clear()
 
     spot_entries = [
@@ -563,7 +563,7 @@ def test_del_identity_duplicates_missing_unsafe_and_api_failure_semantics(
     yt.inspect_calls.clear()
     yt.download_calls.clear()
     fx.notifier.calls.clear()
-    fx.rsgain.calls.clear()
+    fx.rsgain.reset()
     fx.encoder.calls.clear()
     fx.tagger.calls.clear()
 
@@ -593,7 +593,8 @@ def test_del_identity_duplicates_missing_unsafe_and_api_failure_semantics(
     assert result.sync_result is None
     assert yt.inspect_calls == []
     assert yt.download_calls == []
-    assert fx.rsgain.calls == []
+    assert fx.rsgain.invocation_count == 0
+    assert fx.rsgain.full_calls == [] and fx.rsgain.file_calls == []
 
     # ---- fake Navidrome: exact surviving vs removed entries -------------------
     assert subsonic.entry_keys(DEL_PLAYLIST_ID) == [
@@ -778,7 +779,7 @@ def test_quarantine_failure_after_api_ack_tombstones_then_next_control_retries_c
     yt.inspect_calls.clear()
     yt.download_calls.clear()
     fx.notifier.calls.clear()
-    fx.rsgain.calls.clear()
+    fx.rsgain.reset()
 
     subsonic = FakeSubsonic(
         {

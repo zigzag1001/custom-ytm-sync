@@ -6,7 +6,8 @@ Design summary (see ``docs/ARCHITECTURE.md``):
   stores use WAL journaling, ``foreign_keys=ON``, a busy timeout and a
   versioned ``schema_migrations`` table.  :meth:`StateStore.close` runs
   ``PRAGMA wal_checkpoint(TRUNCATE)`` so an idle database can be snapshotted
-  by a read-only run.
+  by a read-only run.  Schema version 2 adds the ReplayGain ledger
+  ``replaygain_files`` (see :meth:`StateStore.update_replaygain_files`).
 * **Every read-only store works on an in-memory database** and is
   ``read_only=True, in_memory=True, writable=True``: an existing database is
   snapshotted with ``mode=ro&immutable=1`` plus ``sqlite3.Connection.backup``
@@ -59,6 +60,8 @@ from ..models import (
     LocalFile,
     PendingWork,
     PublishJournalEntry,
+    ReplaygainRecord,
+    ReplaygainStatus,
     SourceKind,
     SourceMember,
     SourceRecord,
@@ -81,7 +84,7 @@ __all__ = [
 ]
 
 STATE_DB_FILENAME = "state.sqlite3"
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 SYNC_REQUEST_DEDUPE_KEY = "sync"
 SYNC_DEDUPE_KEY = SYNC_REQUEST_DEDUPE_KEY
 LEGACY_IMPORTED_META_KEY = "legacy_archive_imported_at"
@@ -99,6 +102,8 @@ _ALL_STATES = (_READY, _MISSING, _UNAVAILABLE, _RETRYABLE, _LOCAL_FAILURE, _TOMB
 _WORK_KINDS = tuple(kind.value for kind in WorkKind)
 _WORK_STATUSES = tuple(status.value for status in WorkStatus)
 _SOURCE_KINDS = tuple(kind.value for kind in SourceKind)
+_REPLAYGAIN_STATUSES = tuple(status.value for status in ReplaygainStatus)
+_SQLITE_INT_MAX = 0x7FFFFFFFFFFFFFFF
 
 
 class _UnsetType:
@@ -240,7 +245,28 @@ CREATE TABLE meta (
 CREATE INDEX idx_library_items_state ON library_items (library_id, state);
 """
 
-_MIGRATIONS: tuple[tuple[int, str], ...] = ((1, _MIGRATION_1),)
+# Schema v2: incremental ReplayGain ledger.  It deliberately has no foreign
+# key: the ledger also tracks external/legacy audio files that are not
+# published library items, and it must survive item deletion/tombstoning as
+# long as the file facts are unchanged.  PRIMARY KEY(library_id, relative_path)
+# makes each path a single authoritative row; status 'ok' means "this file was
+# scanned successfully and its facts were exactly (size_bytes, mtime_ns)".
+_MIGRATION_2 = f"""
+CREATE TABLE replaygain_files (
+    library_id TEXT NOT NULL,
+    relative_path TEXT NOT NULL CHECK {_REL_PATH_CHECK},
+    size_bytes INTEGER NOT NULL CHECK (size_bytes >= 0),
+    mtime_ns INTEGER NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('ok', 'failed')),
+    scanned_at TEXT,
+    last_error TEXT,
+    PRIMARY KEY (library_id, relative_path)
+);
+
+CREATE INDEX idx_replaygain_status ON replaygain_files (library_id, status);
+"""
+
+_MIGRATIONS: tuple[tuple[int, str], ...] = ((1, _MIGRATION_1), (2, _MIGRATION_2))
 
 _REQUIRED_TABLES = frozenset(
     {
@@ -253,6 +279,7 @@ _REQUIRED_TABLES = frozenset(
         "pending_control_work",
         "publish_journal",
         "meta",
+        "replaygain_files",
     }
 )
 
@@ -488,6 +515,32 @@ def _journal_from_row(row: sqlite3.Row, library_id: str) -> PublishJournalEntry:
         run_id=row["run_id"],
         created_at=_iso_to_datetime(row["created_at"], "publish_journal.created_at"),
         library_id=library_id,
+    )
+
+
+def _replaygain_from_row(row: sqlite3.Row) -> ReplaygainRecord:
+    raw_status = row["status"]
+    try:
+        ReplaygainStatus(raw_status)
+    except ValueError as exc:
+        raise StateError(
+            f"replaygain_files row for {row['relative_path']!r} has invalid status {raw_status!r}"
+        ) from exc
+    try:
+        size_bytes = int(row["size_bytes"])
+        mtime_ns = int(row["mtime_ns"])
+    except (TypeError, ValueError) as exc:
+        raise StateError(
+            f"replaygain_files row for {row['relative_path']!r} has non-integer file facts"
+        ) from exc
+    return ReplaygainRecord(
+        relative_path=row["relative_path"],
+        size_bytes=size_bytes,
+        mtime_ns=mtime_ns,
+        status=raw_status,
+        library_id=row["library_id"],
+        scanned_at=_iso_to_datetime(row["scanned_at"], "replaygain_files.scanned_at"),
+        last_error=row["last_error"],
     )
 
 
@@ -779,7 +832,7 @@ class StateStore:
                     pass
         assert memory is not None
         try:
-            self._validate_schema(memory, db_path)
+            self._prepare_snapshot(memory, db_path)
         except BaseException:
             try:
                 memory.close()
@@ -787,6 +840,40 @@ class StateStore:
                 pass
             raise
         return memory
+
+    def _prepare_snapshot(self, conn: sqlite3.Connection, db_path: Path) -> None:
+        """Validate a read-only snapshot, upgrading old schemas in memory only.
+
+        The source connection is already closed and *conn* is the private
+        in-memory copy, so applying missing migrations here never touches the
+        on-disk database: a v1 database is snapshotted, migrated to v2 inside
+        :memory:, and used for simulation; disk bytes and sidecars stay
+        untouched.  Newer-than-supported versions and non-ytm-sync/corrupt
+        databases still fail closed with :class:`StateError`.
+        """
+
+        try:
+            tables = self._table_names(conn)
+            if "schema_migrations" not in tables:
+                raise StateError(f"not a ytm-sync state database (missing schema_migrations): {db_path}")
+            versions = self._schema_versions(conn)
+            if not versions:
+                raise StateError(f"state database has no recorded schema version: {db_path}")
+            current = max(versions)
+            if current > SCHEMA_VERSION:
+                raise StateError(
+                    f"state database schema version {current} is newer than supported version "
+                    f"{SCHEMA_VERSION}: {db_path}"
+                )
+            if current < SCHEMA_VERSION:
+                # Older snapshot: apply only the missing migrations to the
+                # in-memory working copy, then validate the upgraded schema.
+                self._apply_migrations(conn)
+            self._validate_schema(conn, db_path)
+        except sqlite3.Error as exc:
+            raise StateError(
+                f"cannot upgrade state snapshot {db_path} to schema version {SCHEMA_VERSION}: {exc}"
+            ) from exc
 
     def _open_readwrite(self, db_path: Path, db_exists_nonempty: bool) -> None:
         self.in_memory = False
@@ -2012,6 +2099,174 @@ class StateStore:
         with self._transaction() as conn:
             conn.execute("DELETE FROM publish_journal WHERE video_id = ?", (vid,))
 
+    # -- ReplayGain ledger (schema v2) ---------------------------------
+    def list_replaygain_files(self) -> list[ReplaygainRecord]:
+        """Return the ReplayGain ledger for this library ordered by relative_path.
+
+        Independent of ``library_items``/``local_files``: rows may cover
+        external or not-yet-published audio files that have no library item.
+        """
+
+        with self._lock:
+            conn = self._require_conn()
+            rows = conn.execute(
+                "SELECT * FROM replaygain_files WHERE library_id = ? ORDER BY relative_path ASC",
+                (self.library_id,),
+            ).fetchall()
+            return [_replaygain_from_row(row) for row in rows]
+
+    def get_replaygain_file(self, relative_path: str) -> ReplaygainRecord | None:
+        """Return the ledger row for *relative_path*, or None when absent.
+
+        Valid paths are normalised to canonical POSIX before lookup, so a
+        Windows-style input matches the stored row; unsafe/empty/non-string
+        input has no row and returns None (writes still reject such paths).
+        """
+
+        try:
+            rel = normalize_relative_path(relative_path)
+        except (ValueError, TypeError):
+            return None
+        with self._lock:
+            conn = self._require_conn()
+            row = conn.execute(
+                "SELECT * FROM replaygain_files WHERE library_id = ? AND relative_path = ?",
+                (self.library_id, rel),
+            ).fetchone()
+            return None if row is None else _replaygain_from_row(row)
+
+    def _prepare_replaygain_record(
+        self, record: Any, now_iso: str
+    ) -> tuple[str, int, int, str, str, str | None]:
+        """Validate one upsert and return the canonical column tuple."""
+
+        if not isinstance(record, ReplaygainRecord):
+            raise TypeError("upserts must contain ReplaygainRecord instances")
+        if record.library_id != self.library_id:
+            raise ValueError(
+                f"ReplaygainRecord.library_id ({record.library_id!r}) does not match store library "
+                f"({self.library_id!r})"
+            )
+        rel = normalize_relative_path(record.relative_path)
+        label = f"ReplaygainRecord({rel!r})"
+        size = record.size_bytes
+        if isinstance(size, bool) or not isinstance(size, int):
+            raise TypeError(f"{label}.size_bytes must be an integer")
+        if size < 0:
+            raise ValueError(f"{label}.size_bytes must be >= 0")
+        if size > _SQLITE_INT_MAX:
+            raise ValueError(f"{label}.size_bytes is too large for a SQLite INTEGER")
+        mtime = record.mtime_ns
+        if isinstance(mtime, bool) or not isinstance(mtime, int):
+            raise TypeError(f"{label}.mtime_ns must be an integer")
+        if mtime < 0:
+            raise ValueError(f"{label}.mtime_ns must be >= 0")
+        if mtime > _SQLITE_INT_MAX:
+            raise ValueError(f"{label}.mtime_ns is too large for a SQLite INTEGER")
+        raw_status = record.status
+        if isinstance(raw_status, ReplaygainStatus):
+            status_value = raw_status.value
+        elif isinstance(raw_status, str):
+            try:
+                status_value = ReplaygainStatus(raw_status).value
+            except ValueError as exc:
+                raise ValueError(
+                    f"{label}.status must be 'ok' or 'failed', got {raw_status!r}"
+                ) from exc
+        else:
+            raise TypeError(f"{label}.status must be a ReplaygainStatus or string")
+        if record.scanned_at is None:
+            scanned_iso = now_iso  # default for upserts: the call's 'now'
+        else:
+            scanned_iso = _datetime_to_iso(record.scanned_at, f"{label}.scanned_at")
+        last_error = record.last_error
+        if last_error is not None and not isinstance(last_error, str):
+            raise TypeError(f"{label}.last_error must be a string or None")
+        if status_value == ReplaygainStatus.OK.value:
+            # An 'ok' row is a clean scan; never persist a stale error with it.
+            error_value: str | None = None
+        else:
+            error_value = last_error if last_error else None
+        return (rel, size, mtime, status_value, scanned_iso, error_value)
+
+    def update_replaygain_files(
+        self,
+        upserts: Sequence[ReplaygainRecord] = (),
+        *,
+        delete_paths: Sequence[str] = (),
+        now: datetime | None = None,
+    ) -> None:
+        """Atomically upsert and prune ReplayGain ledger rows for this library.
+
+        * ``upserts``: sequence of :class:`ReplaygainRecord`.  Relative paths
+          are validated and normalised to canonical POSIX; ``status`` must be
+          ``ok``/``failed`` (string or :class:`ReplaygainStatus`); ``size_bytes``
+          and ``mtime_ns`` must be non-negative integers (``bool`` rejected);
+          ``scanned_at`` defaults to the call's ``now`` when the record's
+          value is None; an explicit aware datetime is stored as UTC ISO.
+          ``status='ok'`` always forces ``last_error`` to NULL; for
+          ``'failed'`` an empty error string is stored as NULL.
+        * ``delete_paths``: relative paths to remove (validated/normalised);
+          deleting a path that has no row is an idempotent no-op.
+        * Order: all upserts are applied in sequence, then all deletes.  A
+          path that appears in both therefore ends up **deleted**.  Duplicate
+          upsert paths are allowed and applied in order, so the **last**
+          record for a (normalised) path wins.
+        * Persistence: conflict on ``(library_id, relative_path)`` replaces
+          every fact column (``size_bytes``, ``mtime_ns``, ``status``,
+          ``scanned_at``, ``last_error``).
+        * Everything is validated before the transaction starts and all
+          writes commit in one ``BEGIN IMMEDIATE`` transaction, so invalid
+          input or a mid-batch failure leaves the ledger unchanged.  Works on
+          read-only stores (in-memory working copy); never raises
+          :class:`~ytm_sync.errors.ReadOnlyViolation`.
+        """
+
+        # -- validate inputs (no database writes yet) ------------------
+        if upserts is None:
+            upsert_items: list[Any] = []
+        elif isinstance(upserts, (str, bytes, bytearray)) or isinstance(upserts, MappingABC):
+            raise TypeError("upserts must be a sequence of ReplaygainRecord instances")
+        else:
+            try:
+                upsert_items = list(upserts)
+            except TypeError as exc:
+                raise TypeError("upserts must be a sequence of ReplaygainRecord instances") from exc
+        if delete_paths is None:
+            raw_deletes: list[Any] = []
+        elif isinstance(delete_paths, (str, bytes, bytearray, MappingABC)):
+            raise TypeError("delete_paths must be a sequence of relative path strings, not a single string or mapping")
+        else:
+            try:
+                raw_deletes = list(delete_paths)
+            except TypeError as exc:
+                raise TypeError("delete_paths must be a sequence of relative path strings") from exc
+        now_iso = to_iso(self._now(now))
+        prepared = [self._prepare_replaygain_record(record, now_iso) for record in upsert_items]
+        delete_rel: list[str] = []
+        for raw_path in raw_deletes:
+            if not isinstance(raw_path, str):
+                raise TypeError("delete_paths must contain relative path strings")
+            delete_rel.append(normalize_relative_path(raw_path))
+
+        # -- apply atomically ------------------------------------------
+        with self._transaction() as conn:
+            for rel, size, mtime, status_value, scanned_iso, error_value in prepared:
+                conn.execute(
+                    "INSERT INTO replaygain_files (library_id, relative_path, size_bytes, mtime_ns, "
+                    "status, scanned_at, last_error) VALUES (?, ?, ?, ?, ?, ?, ?) "
+                    "ON CONFLICT(library_id, relative_path) DO UPDATE SET "
+                    "size_bytes = excluded.size_bytes, mtime_ns = excluded.mtime_ns, "
+                    "status = excluded.status, scanned_at = excluded.scanned_at, "
+                    "last_error = excluded.last_error",
+                    (self.library_id, rel, size, mtime, status_value, scanned_iso, error_value),
+                )
+            for rel in delete_rel:
+                conn.execute(
+                    "DELETE FROM replaygain_files WHERE library_id = ? AND relative_path = ?",
+                    (self.library_id, rel),
+                )
+
     # -- integrity -----------------------------------------------------
     def _constraint_violations(self, conn: sqlite3.Connection) -> list[str]:
         """Rows that violate the schema CHECK constraints.
@@ -2026,6 +2281,7 @@ class StateStore:
         work_kinds = ", ".join(f"'{value}'" for value in _WORK_KINDS)
         work_statuses = ", ".join(f"'{value}'" for value in _WORK_STATUSES)
         source_kinds = ", ".join(f"'{value}'" for value in _SOURCE_KINDS)
+        replaygain_statuses = ", ".join(f"'{value}'" for value in _REPLAYGAIN_STATUSES)
         checks: list[tuple[str, str]] = [
             (
                 "library_items.state",
@@ -2075,6 +2331,24 @@ class StateStore:
             (
                 "pending_control_work.attempts",
                 "SELECT id, attempts FROM pending_control_work WHERE attempts < 0",
+            ),
+            (
+                "replaygain_files.status",
+                f"SELECT library_id, relative_path, status FROM replaygain_files "
+                f"WHERE status NOT IN ({replaygain_statuses})",
+            ),
+            (
+                "replaygain_files.size_bytes",
+                "SELECT library_id, relative_path, size_bytes FROM replaygain_files WHERE size_bytes < 0",
+            ),
+            (
+                "replaygain_files.mtime_ns",
+                "SELECT library_id, relative_path, mtime_ns FROM replaygain_files WHERE mtime_ns < 0",
+            ),
+            (
+                "replaygain_files.relative_path",
+                f"SELECT library_id, relative_path, relative_path FROM replaygain_files "
+                f"WHERE NOT {_REL_PATH_CHECK}",
             ),
         ]
         issues: list[str] = []

@@ -96,8 +96,16 @@ class SourceResult:
 
 @dataclass(slots=True)
 class MaintenanceResult:
-    replaygain: str = "not_run"  # not_run | ok | failed | would_run (read-only)
+    replaygain: str = "not_run"  # not_run | ok | failed | would_run | disabled
     replaygain_error: str = ""
+    replaygain_mode: str = ""
+    replaygain_total_files: int = 0
+    replaygain_candidates: int = 0
+    replaygain_new_files: int = 0
+    replaygain_changed_files: int = 0
+    replaygain_processed: int = 0
+    replaygain_failed_files: int = 0
+    replaygain_pruned: int = 0
     integrity: str = "not_run"  # not_run | ok | failed
     integrity_errors: list[str] = field(default_factory=list)
     reconciled: bool = False
@@ -107,6 +115,14 @@ class MaintenanceResult:
         return {
             "replaygain": self.replaygain,
             "replaygain_error": self.replaygain_error,
+            "replaygain_mode": self.replaygain_mode,
+            "replaygain_total_files": self.replaygain_total_files,
+            "replaygain_candidates": self.replaygain_candidates,
+            "replaygain_new_files": self.replaygain_new_files,
+            "replaygain_changed_files": self.replaygain_changed_files,
+            "replaygain_processed": self.replaygain_processed,
+            "replaygain_failed_files": self.replaygain_failed_files,
+            "replaygain_pruned": self.replaygain_pruned,
             "integrity": self.integrity,
             "integrity_errors": list(self.integrity_errors),
             "reconciled": self.reconciled,
@@ -285,7 +301,19 @@ def render_root_summary(result: RootRunResult) -> str:
     if result.maintenance.replaygain != "not_run" or result.maintenance.integrity != "not_run":
         rg = result.maintenance.replaygain
         ig = result.maintenance.integrity
-        lines.append(f"  maintenance: replaygain={rg} integrity={ig}")
+        rg_detail = ""
+        if result.maintenance.replaygain_mode:
+            rg_detail = (
+                f" ({result.maintenance.replaygain_mode}; "
+                f"tracked={result.maintenance.replaygain_total_files}, "
+                f"candidates={result.maintenance.replaygain_candidates}, "
+                f"new={result.maintenance.replaygain_new_files}, "
+                f"changed={result.maintenance.replaygain_changed_files}, "
+                f"scanned={result.maintenance.replaygain_processed}, "
+                f"failed={result.maintenance.replaygain_failed_files}, "
+                f"pruned={result.maintenance.replaygain_pruned})"
+            )
+        lines.append(f"  maintenance: replaygain={rg}{rg_detail} integrity={ig}")
         if result.maintenance.replaygain_error:
             lines.append(f"    replaygain error: {result.maintenance.replaygain_error}")
         for issue in result.maintenance.integrity_errors:

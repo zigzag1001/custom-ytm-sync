@@ -5,9 +5,10 @@ Reliable YouTube Music → self-hosted music library synchronizer (rewrite of
 
 `ytm-sync` downloads configured YouTube Music tracks/playlists/albums into one
 or more library roots, writes tagged Opus files with artwork, exports M3U8
-playlists in source order, applies ReplayGain, validates state after each pass,
-and handles Navidrome `spoticheck` / `del` control playlists. It is designed to
-run unattended from cron and to be safely repeatable.
+playlists in source order, applies ReplayGain incrementally to new/changed
+files, validates state after each pass, and handles Navidrome `spoticheck` /
+`del` control playlists. It is designed to run unattended from cron and to be
+safely repeatable.
 
 The behavioural contract is [`REWRITE_REQUIREMENTS.md`](REWRITE_REQUIREMENTS.md);
 the working architecture and module contracts are in
@@ -15,13 +16,14 @@ the working architecture and module contracts are in
 
 > **Rewrite status:** this branch implements the full modular rewrite
 > (state store, read-only mode, atomic publishing, playlists, MusicBrainz
-> metadata policy, ReplayGain, Navidrome controls, migration/audit, tests and
-> deployment). The legacy `py/` scripts are removed. Live flat inspection,
+> metadata policy, incremental ReplayGain, Navidrome controls, migration/audit,
+> tests and deployment). The legacy `py/` scripts are removed. Live flat inspection,
 > one-track yt-dlp download/encode/tag/artwork, MusicBrainz + Cover Art Archive
 > enrichment, transient retry, and read-only control were exercised against
 > the supplied test playlist and a real Navidrome (GET-only) in temporary
-> roots. `rsgain` and live Navidrome mutations were not run against production
-> data; see [Verification and limits](#verification-and-limits).
+> roots. Real rsgain was exercised inside the built Docker image against a
+> temporary root (not production data); live Navidrome mutations were not run.
+> See [Verification and limits](#verification-and-limits).
 
 ## Read-only safety switch (test against a real library first)
 
@@ -50,15 +52,17 @@ yt-dlp download, no ffmpeg, no `rsgain`, no ntfy POST and no Navidrome
 What read-only sync still does, so the run is a real test of the new planner:
 
 - Opens an existing new-format state DB as an in-memory snapshot (fail-closed if
-  a non-empty WAL is present), or simulates legacy `downloaded.txt` migration
-  in memory.
+  a non-empty WAL is present; an older-schema snapshot is upgraded in memory
+  only), or simulates legacy `downloaded.txt` migration in memory.
 - Runs recovery checks, filesystem validation, adoption of untracked tagged
   audio and reconciliation against the read-only in-memory state.
 - Reads `urls.txt`, refreshes sources with flat yt-dlp inspection, plans new /
   repair / retry / recheck downloads, and reports archived, missing,
   unavailable, tombstoned and waiting entries separately.
 - Computes playlist M3U8 contents and diffs against what is on disk, without
-  writing; reports ReplayGain as `would_run`.
+  writing. Plans ReplayGain against the in-memory ledger: reports `would_run`
+  with new/changed/up-to-date counts when files need scanning, or `ok` when
+  everything is already tracked; never invokes rsgain or writes ledger rows.
 - Leaves `current.log`/`last.log` untouched and prints would-be log lines.
 - Validates read-only `del` targets and reports `would_delete` / failures;
   reports `would_clear` for a non-empty `spoticheck`. It never changes Navidrome.
@@ -127,15 +131,28 @@ environment variables override `.env`. Never commit `.env` or credentials.
 Docker:
 
 ```bash
-docker compose -f docker-compose.yml -f docker-compose.cron.yml build
-docker compose -f docker-compose.yml -f docker-compose.cron.yml run --rm ytmusic-dl
-# control job:
-docker compose -f docker-compose.yml -f docker-compose.cron_2.yml run --rm ytmusic-dl
+docker compose build ytm-sync
+docker compose run --rm ytm-sync sync       # downloader / maintenance pass
+docker compose run --rm ytm-sync control    # Navidrome spoticheck/del job
 ```
 
-The worker runs as UID/GID `1000:1000`, mounts `./src`/`.env` and the music
-libraries, and uses the shared external `caddy_network` with the
-`bgutil-provider` service. See the compose files for the host mount paths.
+There is **one** [`docker-compose.yml`](docker-compose.yml) for both the
+`bgutil-provider` and a single `ytm-sync` worker service. Both scheduled jobs
+use the same image, env, volumes and network; only the command differs
+(`sync` or `control`), so there are no per-job Compose overlays to keep in
+sync. The long-running provider can be started once with
+`docker compose up -d bgutil-provider` (or is started on demand as a
+dependency of `run`). The worker runs as UID/GID `1000:1000`, mounts
+`./src`/`.env` and the music libraries, and uses the shared external
+`caddy_network`. See the Compose file for the host mount paths.
+
+For host cron, [`forcron.sh`](forcron.sh) takes the job name as its argument:
+
+```cron
+# example crontab entries; adjust paths/schedules to taste
+15 * * * * /home/debian/mele_config/containers/custom-ytm-sync/forcron.sh sync
+*/5 * * * * /home/debian/mele_config/containers/custom-ytm-sync/forcron.sh control
+```
 
 ## Commands
 
@@ -202,6 +219,10 @@ Key settings:
   (0 = never auto-retry unavailable; e.g. 30 rechecks monthly), MusicBrainz
   threshold/rate/timeout, yt-dlp socket timeout, HTTP timeout, ffmpeg/rsgain
   binaries and timeouts. Invalid values are fatal configuration errors.
+- ReplayGain: `YTM_SYNC_REPLAYGAIN_MODE` is `incremental` (default), `full`, or
+  `off`; `YTM_SYNC_REPLAYGAIN_BATCH_SIZE` (default 50) caps files per rsgain
+  invocation. `ytm-sync sync --full-replaygain` forces a one-off full sweep.
+  See [Incremental ReplayGain](#incremental-replaygain).
 
 Secrets are never placed in `repr(settings)` or structured run records. Log and
 error strings pass through redaction for password/salt/token values (at least 4
@@ -257,9 +278,10 @@ work):
    missing, tombstoned, failed and not-yet-downloaded entries are omitted.
    M3U8 paths are relative to `playlists/` (`../Artist/Album/...`), with
    `#EXTINF` duration/display text read from tags where possible.
-9. **Maintenance**: `rsgain easy -p no_album -S <root>`; SQLite integrity and
-   foreign-key checks; post-download existence validation. Failures are
-   reported per root and do not stop later roots.
+9. **Maintenance**: incremental ReplayGain for new/changed audio files (see
+   below; a full-root `rsgain easy -p no_album -S <root>` sweep remains
+   available); SQLite integrity and foreign-key checks; post-download existence
+   validation. Failures are reported per root and do not stop later roots.
 10. **Notify**: if new tracks were saved, POST an ntfy digest titled
     `Downloaded N song(s)` listing up to five numbered tracks followed by
     `and N more` when needed. No summary is sent when nothing new was saved.
@@ -270,12 +292,68 @@ work):
     unhandled exception attempts one ntfy error notification and continues with
     later roots.
 
+### Incremental ReplayGain
+
+ReplayGain is not re-applied to the whole library every pass. Each root keeps a
+ledger (`replaygain_files` in its state DB) of every rsgain-supported audio file
+under the root — not only files managed by ytm-sync — with the file's size,
+mtime (ns) and scan status **after** the last ReplayGain pass. On every sync:
+
+- All audio files under the root are enumerated and `stat`-ed (a cheap
+  directory walk; unchanged files are neither opened nor decoded). Files in
+  `.ytm-sync`, `playlists`, hidden directories and symlinks are ignored.
+- A file whose ledger row is `ok` and whose `(size_bytes, mtime_ns)` still match
+  is skipped without invoking rsgain.
+- A file not in the ledger (new download from this pass, a newly adopted or
+  moved file, or a file placed in the library by another tool) is scanned with
+  `rsgain custom -s i -c p -l -18 -q -S -- <files...>`. The flags reproduce the
+  legacy `easy -p no_album` preset (standard ReplayGain tags, no album tags,
+  -18 LUFS, positive clipping protection). `-S` lets rsgain skip an externally
+  added file that already carries compatible ReplayGain tags.
+- A file whose fingerprint differs from its ledger row (modified/replaced
+  externally, repaired, or re-tagged) is force-rescanned **without** `-S`, so
+  stale ReplayGain tags from a previous version of the file cannot make rsgain
+  skip it. Previously failed files are retried the same way.
+- Ledger rows for files that no longer exist are pruned.
+- Files are passed explicitly to rsgain in batches (`YTM_SYNC_REPLAYGAIN_BATCH_SIZE`,
+  default 50), so rsgain never walks the whole tree. If a batch fails, ytm-sync
+  retries its files individually to isolate a bad file; successful files are
+  recorded `ok`, failures are recorded `failed` with the error and retried on
+  the next sync (the run exits `11`). A missing/unexecutable rsgain fails fast.
+- If every file is up to date, **rsgain is not invoked at all**. The second
+  pass after a download only scans the newly downloaded track(s).
+
+The first incremental run on a pre-existing library (no ledger yet) treats all
+existing audio as candidates and passes them with `-S`: files already carrying
+ReplayGain from the old tool are skipped by rsgain (cheap tag check, no audio
+re-analysis), while files missing ReplayGain get tagged. That establishes the
+baseline once; no full root sweep is needed afterwards. For a whole-root
+repair sweep use `ytm-sync sync --full-replaygain` or
+`YTM_SYNC_REPLAYGAIN_MODE=full` (legacy `rsgain easy -p no_album -S <root>`,
+then the ledger is refreshed): rsgain checks every audio file under the root
+and tags any without ReplayGain, while files already carrying ReplayGain are
+skipped by `-S`. Forcing recomputation of an already-tagged file happens
+automatically in incremental mode when its size/mtime changes; `off` disables
+ReplayGain. Read-only runs never invoke rsgain or update the ledger; they
+report `replaygain=would_run` with candidate/new/changed counts when files
+need scanning, or `ok` when up to date.
+
+Maintenance summary fields (human summary and run JSON) include
+`replaygain_mode`, `replaygain_total_files`, `replaygain_candidates`,
+`replaygain_new_files`, `replaygain_changed_files`, `replaygain_processed`,
+`replaygain_failed_files` and `replaygain_pruned`.
+
+The directory walk/stat pass is still O(files) per sync — that is how new
+external files are discovered without relying on OS-specific filesystem
+watchers. The expensive part (decoding audio and rewriting tags) happens only
+for ledger misses.
+
 ### Archive and identity model
 
 - Identity is the YouTube video ID.
 - State is per root in SQLite (WAL, foreign keys, short transactions, versioned
   schema migrations): `library_items`, `local_files`, `tombstones`, `sources`,
-  `source_members`, `pending_control_work`, `publish_journal`.
+  `source_members`, `pending_control_work`, `publish_journal`, `replaygain_files`.
 - `ready` = published + tagged + committed; `missing` = was published, file is
   gone, path is frozen and the next sync repairs it; `unavailable` = permanent
   video failure (with reason; optional periodic recheck); `retryable_failure` =
@@ -405,7 +483,8 @@ behaviour, the SQLite state store and constraints, filesystem guard/audit hook,
 atomic publish/collision/recovery, yt-dlp option/parse/error/cookie-read-only
 handling, Subsonic envelope/auth/identity removal, ntfy/rsgain, legacy
 migration, playlist output/diffs, inventory, read-only tree immutability, and
-fake end-to-end sync/control scenarios.
+fake end-to-end sync/control scenarios, incremental ReplayGain planning/ledger
+behavior, and the single-Compose-file deployment layout.
 
 Verified live on the development host against the supplied unlisted test
 playlist, real YouTube/yt-dlp, real MusicBrainz/Cover Art Archive and a real
@@ -435,15 +514,46 @@ Navidrome (guest, GET-only):
   Subsonic: the Navidrome entry was removed by identity, the file moved to
   `.ytm-sync/trash`, the item tombstoned, the playlist regenerated without the
   track, and the `Deleted Songs` notification formatted.
+- real Docker build (`docker compose build ytm-sync`) on the development host:
+  the image installs ffmpeg 7.1.6, rsgain 3.6 and Deno and starts `ytm-sync`;
+- real rsgain 3.6 inside the built image against a temporary mounted library
+  containing a generated Opus: the first incremental baseline invoked
+  `rsgain custom -s i -c p -l -18 -q -S -- <file>` and wrote
+  `REPLAYGAIN_TRACK_GAIN=3.75 dB` / `REPLAYGAIN_TRACK_PEAK=0.125854` (no album
+  tags); a second pass made **zero** rsgain invocations; a new external file
+  was the only file passed in the next pass (with `-S`); touching an existing
+  file caused only that file to be passed **without** `-S` (forced rescan);
+  read-only sync with a pending external file reported `would_run`, made zero
+  rsgain calls and left all 19 tree entries identical (SHA-256, size,
+  mtime_ns, including directories); `sync --full-replaygain` ran the real
+  `rsgain easy -p no_album -S <root>`, refreshed the ledger, and the following
+  incremental pass made zero rsgain calls.
 
-Not verified live here: actual `rsgain` execution (the binary is not installed
-on the Windows development host; tests use a fake executable), and a real
-Navidrome `del`/`spoticheck` mutation (deliberately not exercised against the
-host's production playlists; unit/integration tests use real HTTP/JSON shapes
-and stateful fakes).
+Not verified live here: a real Navidrome `del`/`spoticheck` mutation
+(deliberately not exercised against the host's production playlists;
+unit/integration tests use real HTTP/JSON shapes and stateful fakes), and the
+actual local filesystem of the production library (not mounted in this
+environment; Docker/rsgain checks used a temporary mounted root).
 
 ### Migration notes / intentional differences from the legacy scripts
 
+- **Deployment (2026-12):** the two cron Compose overlays were replaced by the
+  single [`docker-compose.yml`](docker-compose.yml) with one `ytm-sync` worker.
+  Update host crontab commands to `forcron.sh sync` and `forcron.sh control`
+  (or call `docker compose -f .../docker-compose.yml run --rm ytm-sync sync|control`
+  directly). A `docker compose up -d` that previously used only the provider
+  file remains valid; start `bgutil-provider` as before. If an old deployment
+  still names `ytmusic-dl`, rename it to `ytm-sync`.
+- **State schema v2:** existing v1 `state.sqlite3` files upgrade automatically
+  on the next writable run (the `replaygain_files` ledger is added; all prior
+  data is preserved). Read-only runs of a v1 DB upgrade only their in-memory
+  snapshot and leave the on-disk v1 file untouched until a writable run.
+- **ReplayGain:** the default is now incremental. The first pass after upgrading
+  establishes the ledger by passing existing audio to rsgain with `-S` (files
+  already carrying ReplayGain are skipped by rsgain; untagged files are tagged);
+  later passes touch only new/changed/external files. Use
+  `YTM_SYNC_REPLAYGAIN_MODE=full` or `sync --full-replaygain` for the old
+  whole-root sweep, or `off` to disable it.
 - `downloaded.txt` is imported once into SQLite and never modified again.
   Backups of the pruned text archive are obsolete; missing entries become a
   repair state instead of being silently forgotten.

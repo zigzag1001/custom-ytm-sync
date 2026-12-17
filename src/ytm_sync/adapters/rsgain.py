@@ -1,4 +1,16 @@
-"""ReplayGain adapter: thin wrapper around ``rsgain easy -p no_album -S <root>``.
+"""ReplayGain adapter: full-root Easy mode and explicit-file Custom mode.
+
+Two invocation styles are exposed:
+
+* :meth:`RsgainAdapter.run` / :meth:`RsgainAdapter.command` — the legacy
+  whole-root sweep ``rsgain easy -p no_album -S <root>`` (used by
+  ``YTM_SYNC_REPLAYGAIN_MODE=full``).
+* :meth:`RsgainAdapter.run_files` / :meth:`RsgainAdapter.command_files` —
+  ``rsgain custom -s i -c p -l -18 -q [-S] -- <files...>`` for explicit
+  new/changed files.  The flags reproduce the ``no_album`` Easy-mode preset
+  (standard ReplayGain 2.0 tags, album tags disabled, target -18 LUFS,
+  positive clipping protection, default max-peak/Opus/ID3v2 settings) so both
+  modes write equivalent tags.  ``skip_existing`` maps to ``-S``.
 
 ``rsgain`` rewrites audio files in place, so the adapter refuses to run in
 read-only mode before touching the injected runner.  The subprocess never uses
@@ -71,8 +83,41 @@ class RsgainAdapter:
 
         return [str(self._executable), "easy", "-p", "no_album", "-S", str(root)]
 
+    def command_files(
+        self,
+        files: Sequence[Path],
+        *,
+        skip_existing: bool = True,
+    ) -> list[str]:
+        """Return the exact argv for explicit-file Custom-mode tagging.
+
+        ``skip_existing=True`` adds ``-S`` (skip files already carrying
+        ReplayGain information); ``False`` force-rescans/rewrites them.
+        Empty ``files`` yields an empty argv and is treated as a no-op by
+        :meth:`run_files`.
+        """
+
+        if not files:
+            return []
+        command = [
+            str(self._executable),
+            "custom",
+            "-s",
+            "i",  # TagMode=write ReplayGain tags (custom default is scan-only)
+            "-c",
+            "p",  # clipping protection: positive gain adjustment
+            "-l",
+            "-18",  # same target loudness as the no_album Easy preset
+            "-q",
+        ]
+        if skip_existing:
+            command.append("-S")
+        command.append("--")
+        command.extend(str(path) for path in files)
+        return command
+
     def run(self, root: Path, *, read_only: bool = False) -> None:
-        """Apply ReplayGain under ``root``.
+        """Apply ReplayGain over the whole ``root`` (Easy mode).
 
         Raises :class:`ReadOnlyViolation` without invoking the runner when
         ``read_only`` is true.  Otherwise raises :class:`ReplayGainError` if
@@ -85,7 +130,35 @@ class RsgainAdapter:
                 f"ReplayGain tagging is disabled in read-only mode (rsgain would modify files under {root})"
             )
 
-        command = self.command(root)
+        self._run_command(self.command(root), context=str(root))
+
+    def run_files(
+        self,
+        root: Path,
+        files: Sequence[Path],
+        *,
+        skip_existing: bool = True,
+        read_only: bool = False,
+    ) -> None:
+        """Apply ReplayGain to explicit files (Custom mode).
+
+        Only ``files`` are opened/scanned; no directory walk is delegated to
+        rsgain.  An empty file list is a no-op and invokes no subprocess.
+        Raises :class:`ReadOnlyViolation` before touching the runner in
+        read-only mode; any execution failure becomes :class:`ReplayGainError`.
+        """
+
+        if read_only:
+            raise ReadOnlyViolation(
+                f"ReplayGain tagging is disabled in read-only mode (rsgain would modify files under {root})"
+            )
+        if not files:
+            return None
+        command = self.command_files(files, skip_existing=skip_existing)
+        self._run_command(command, context=f"{len(files)} file(s) under {root}")
+        return None
+
+    def _run_command(self, command: list[str], *, context: str) -> None:
         self._log("debug", f"running ReplayGain: {command!r}")
         try:
             completed = self._runner(
@@ -101,9 +174,9 @@ class RsgainAdapter:
         except FileNotFoundError as exc:
             raise ReplayGainError(f"rsgain executable not found: {self._executable!r}") from exc
         except subprocess.TimeoutExpired as exc:
-            raise ReplayGainError(f"rsgain timed out after {self._timeout} seconds for {root}") from exc
+            raise ReplayGainError(f"rsgain timed out after {self._timeout} seconds for {context}") from exc
         except TimeoutError as exc:
-            raise ReplayGainError(f"rsgain timed out after {self._timeout} seconds for {root}") from exc
+            raise ReplayGainError(f"rsgain timed out after {self._timeout} seconds for {context}") from exc
         except OSError as exc:
             raise ReplayGainError(f"rsgain could not be executed ({self._executable!r}): {exc}") from exc
         except Exception as exc:  # noqa: BLE001 - surface any runner failure as ReplayGainError
@@ -115,7 +188,7 @@ class RsgainAdapter:
 
         stderr = getattr(completed, "stderr", None)
         tail = _stderr_tail(stderr)
-        message = f"rsgain exited with code {returncode} for {root}"
+        message = f"rsgain exited with code {returncode} for {context}"
         if tail:
             message += f": {tail}"
         raise ReplayGainError(message)

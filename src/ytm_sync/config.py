@@ -214,6 +214,11 @@ class ToolSettings:
     ffmpeg_timeout: float = 180.0
     rsgain: str = "rsgain"
     rsgain_timeout: float = 1800.0
+    # incremental: only files new/changed since the per-root ReplayGain ledger
+    # was last updated; full: rsgain easy over the whole root every pass;
+    # off: never invoke rsgain.
+    replaygain_mode: str = "incremental"
+    replaygain_batch_size: int = 50
 
 
 @dataclass(frozen=True, slots=True)
@@ -502,6 +507,19 @@ def parse_settings(
         unavailable_recheck_days=recheck_days,
     )
 
+    replaygain_mode = (_optional_text(source.get("YTM_SYNC_REPLAYGAIN_MODE")) or "incremental").lower()
+    if replaygain_mode not in {"incremental", "full", "off"}:
+        raise ConfigError(
+            "YTM_SYNC_REPLAYGAIN_MODE must be one of: incremental, full, off; "
+            f"got {replaygain_mode!r}"
+        )
+    replaygain_batch_size = _parse_int(
+        "YTM_SYNC_REPLAYGAIN_BATCH_SIZE",
+        source.get("YTM_SYNC_REPLAYGAIN_BATCH_SIZE"),
+        default=50,
+        minimum=1,
+        maximum=1000,
+    )
     tools = ToolSettings(
         ffmpeg=_optional_text(source.get("YTM_SYNC_FFMPEG")) or "ffmpeg",
         ffmpeg_timeout=_parse_float(
@@ -515,6 +533,8 @@ def parse_settings(
             minimum=1.0,
             maximum=86400.0,
         ),
+        replaygain_mode=replaygain_mode,
+        replaygain_batch_size=replaygain_batch_size,
     )
 
     # Redaction is a defensive net for logs/error strings, not a substitute

@@ -79,6 +79,10 @@ class FakeClock:
 # ---------------------------------------------------------------------------
 
 FAKE_TAG_MAGIC = b"YTM-SYNC-FAKE-AUDIO/1\n"
+#: Marker appended by the fake rsgain when ``mutate_files=True`` simulates
+#: rsgain rewriting a file in place.  It is only appended after the JSON line,
+#: so :func:`fake_audio_info` keeps reading the fake tag correctly.
+FAKE_REPLAYGAIN_MARKER = b"\nFAKE-REPLAYGAIN:ok\n"
 
 
 def make_wav_bytes(*, duration_seconds: float = 0.15, sample_rate: int = 48000) -> bytes:
@@ -151,7 +155,10 @@ def fake_audio_info(path: str | os.PathLike[str]) -> AudioInfo:
     if not data.startswith(FAKE_TAG_MAGIC):
         return AudioInfo(readable=False)
     try:
-        payload = json.loads(data[len(FAKE_TAG_MAGIC) :].decode("utf-8"))
+        # Only the first line after the magic is the JSON tag payload; trailing
+        # bytes may be a simulated rsgain rewrite marker.
+        raw_payload = data[len(FAKE_TAG_MAGIC) :].split(b"\n", 1)[0]
+        payload = json.loads(raw_payload.decode("utf-8"))
         if not isinstance(payload, dict):
             return AudioInfo(readable=False)
         return AudioInfo(
@@ -262,19 +269,206 @@ class FakeMusicBrainz:
         return self.enrichment
 
 
-class FakeRsgain:
-    def __init__(self, failures: Sequence[BaseException | None] | None = None) -> None:
-        self.calls: list[Path] = []
-        self.failures: list[BaseException | None] = list(failures or [])
+@dataclass(frozen=True)
+class FileScanCall:
+    """One ``RsgainAdapter.run_files`` invocation recorded by :class:`FakeRsgain`."""
 
+    root: Path
+    files: tuple[Path, ...]
+    relative_paths: tuple[str, ...]
+    skip_existing: bool
+
+    def __repr__(self) -> str:
+        return (
+            f"FileScanCall(root={self.root.name!r}, relative_paths={self.relative_paths!r}, "
+            f"skip_existing={self.skip_existing!r})"
+        )
+
+
+class FakeRsgain:
+    """Fake ReplayGain adapter implementing both full-root and explicit-file modes.
+
+    Records invocations separately and clearly:
+
+    * :attr:`full_calls` -- roots passed to ``run(root)`` (legacy whole-root
+      ``rsgain easy`` mode).
+    * :attr:`file_calls` -- :class:`FileScanCall` entries for every
+      ``run_files(root, files, skip_existing=...)`` invocation, with both the
+      original ``files`` and root-relative POSIX ``relative_paths``.
+
+    ``mutate_files=True`` simulates rsgain rewriting scanned files in place so
+    post-scan fingerprints differ from pre-scan ones: fake-tag files get
+    ``FAKE_REPLAYGAIN_MARKER`` appended (unless ``skip_existing`` and the
+    marker is already present); other files only get their ``mtime_ns`` bumped
+    so real Opus fixtures stay decodable.  With ``mutate_files=False`` (the
+    default) files are never touched, which keeps fingerprint assertions in
+    tests that only care about sync/control semantics meaningful.
+
+    Failure injection:
+
+    * ``failures`` -- queue consumed by full-root ``run`` calls (raise the
+      exception; ``None`` means succeed).
+    * ``fail_roots`` -- any invocation for these roots raises
+      ``RuntimeError('simulated rsgain failure ...')``.
+    * ``fail_files`` -- a ``run_files`` call whose files intersect these
+      root-relative paths (or basenames) raises before modifying anything;
+      a batch therefore fails as a whole and per-file fallback calls for the
+      good files still succeed.
+    * ``transient_failures`` -- queue consumed by ``run_files`` calls before
+      file checks (``None`` means proceed); used to simulate a transient batch
+      error where every per-file retry succeeds.
+    """
+
+    def __init__(
+        self,
+        failures: Sequence[BaseException | None] | None = None,
+        *,
+        fail_files: Iterable[str] | None = None,
+        fail_roots: Iterable[str | os.PathLike[str]] | None = None,
+        transient_failures: Sequence[BaseException | None] | None = None,
+        mutate_files: bool = False,
+    ) -> None:
+        self.full_calls: list[Path] = []
+        self.file_calls: list[FileScanCall] = []
+        self.full_failures: list[BaseException | None] = list(failures or [])
+        self.fail_files: set[str] = set(fail_files or ())
+        self.fail_roots: set[str] = {os.path.normcase(str(Path(r).resolve())) for r in (fail_roots or ())}
+        self.transient_failures: list[BaseException | None] = list(transient_failures or ())
+        self.mutate_files = bool(mutate_files)
+        self._tagged_real: set[str] = set()
+
+    # -- bookkeeping ---------------------------------------------------------
+    def reset(self) -> None:
+        """Forget recorded calls (failure injection and tagging state stay)."""
+
+        self.full_calls.clear()
+        self.file_calls.clear()
+
+    @property
+    def invocation_count(self) -> int:
+        return len(self.full_calls) + len(self.file_calls)
+
+    @property
+    def scanned_paths(self) -> list[Path]:
+        """All explicit file arguments from every ``run_files`` call, in order."""
+
+        return [path for call in self.file_calls for path in call.files]
+
+    @property
+    def all_calls(self) -> list[dict[str, Any]]:
+        """Chronological-ish summary: full calls first, then file calls."""
+
+        entries: list[dict[str, Any]] = [
+            {"kind": "full", "root": root} for root in self.full_calls
+        ]
+        entries.extend(
+            {
+                "kind": "files",
+                "root": call.root,
+                "files": call.files,
+                "relative_paths": call.relative_paths,
+                "skip_existing": call.skip_existing,
+            }
+            for call in self.file_calls
+        )
+        return entries
+
+    # -- helpers -------------------------------------------------------------
+    @staticmethod
+    def _relative(root: Path, file: Path) -> str:
+        raw = Path(file)
+        root_resolved = Path(root).resolve()
+        candidate = raw if raw.is_absolute() else Path(root) / raw
+        try:
+            return candidate.resolve().relative_to(root_resolved).as_posix()
+        except (ValueError, OSError):
+            try:
+                return raw.relative_to(root).as_posix()
+            except ValueError:
+                return raw.as_posix()
+
+    def _root_key(self, root: Path) -> str:
+        return os.path.normcase(str(Path(root).resolve()))
+
+    def _tag_file(self, path: Path, *, skip_existing: bool) -> None:
+        target = Path(path)
+        data = target.read_bytes()
+        if data.startswith(FAKE_TAG_MAGIC):
+            if skip_existing and data.endswith(FAKE_REPLAYGAIN_MARKER):
+                return  # already carries ReplayGain -> -S skips it
+            target.write_bytes(data + FAKE_REPLAYGAIN_MARKER)
+            return
+        key = os.path.normcase(str(target.resolve()))
+        if skip_existing and key in self._tagged_real:
+            return
+        st = target.stat()
+        os.utime(target, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
+        self._tagged_real.add(key)
+
+    def _tag_tree(self, root: Path) -> None:
+        from ytm_sync.services.maintenance import discover_audio_files
+
+        for fp in discover_audio_files(Path(root)):
+            self._tag_file(fp.path, skip_existing=True)
+
+    # -- adapter surface -----------------------------------------------------
     def run(self, root: Path, *, read_only: bool = False) -> None:
+        """Full-root sweep (``rsgain easy``)."""
+
         if read_only:
             raise AssertionError("fake rsgain must never be invoked in read-only mode")
-        self.calls.append(Path(root))
-        if self.failures:
-            failure = self.failures.pop(0)
+        target = Path(root)
+        self.full_calls.append(target)
+        if self._root_key(target) in self.fail_roots:
+            raise RuntimeError(f"simulated rsgain failure for root {target.name}")
+        if self.full_failures:
+            failure = self.full_failures.pop(0)
             if failure is not None:
                 raise failure
+        if self.mutate_files:
+            self._tag_tree(target)
+        return None
+
+    def run_files(
+        self,
+        root: Path,
+        files: Sequence[Path],
+        *,
+        skip_existing: bool = True,
+        read_only: bool = False,
+    ) -> None:
+        """Explicit-file scan (``rsgain custom``)."""
+
+        if read_only:
+            raise AssertionError("fake rsgain must never be invoked in read-only mode")
+        target_root = Path(root)
+        paths = tuple(Path(f) for f in files)
+        relative_paths = tuple(self._relative(target_root, p) for p in paths)
+        call = FileScanCall(
+            root=target_root,
+            files=paths,
+            relative_paths=relative_paths,
+            skip_existing=bool(skip_existing),
+        )
+        self.file_calls.append(call)
+        if not paths:
+            raise AssertionError("fake rsgain run_files was called with no files")
+        if self._root_key(target_root) in self.fail_roots:
+            raise RuntimeError(f"simulated rsgain failure for root {target_root.name}")
+        if self.transient_failures:
+            failure = self.transient_failures.pop(0)
+            if failure is not None:
+                raise failure
+        failed = [
+            rel
+            for rel, path in zip(relative_paths, paths)
+            if rel in self.fail_files or Path(rel).name in self.fail_files
+        ]
+        if failed:
+            raise RuntimeError("simulated rsgain failure for " + ", ".join(failed))
+        if self.mutate_files:
+            for path in paths:
+                self._tag_file(path, skip_existing=bool(skip_existing))
         return None
 
 
@@ -912,7 +1106,9 @@ def seed_playlist(
 __all__ = [
     "DEFAULT_NOW",
     "DEFAULT_SEED_URL",
+    "FAKE_REPLAYGAIN_MARKER",
     "FAKE_TAG_MAGIC",
+    "FileScanCall",
     "FakeArtworkResolver",
     "FakeClock",
     "FakeEncoder",

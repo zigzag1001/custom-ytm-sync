@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 
+from ytm_sync.adapters import state as state_mod
 from ytm_sync.adapters.fs import UnsafePathError
 from ytm_sync.adapters.state import (
     LEGACY_IMPORTED_META_KEY,
@@ -30,6 +31,8 @@ from ytm_sync.models import (
     LocalFile,
     PendingWork,
     PublishJournalEntry,
+    ReplaygainRecord,
+    ReplaygainStatus,
     SourceKind,
     SourceRecord,
     Tombstone,
@@ -103,6 +106,74 @@ def fresh_db(tmp_path: Path, name: str = "root") -> tuple[Path, Path]:
     return root, db_path(root)
 
 
+def make_v1_db(tmp_path: Path, name: str = "v1root") -> Path:
+    """Build an explicit schema-v1 database (migration 1 only) with sample rows.
+
+    This is the on-disk shape a previous release left behind: full v1 schema,
+    ``schema_migrations`` containing only version 1, no ``replaygain_files``.
+    """
+
+    root = tmp_path / name
+    root.mkdir(parents=True)
+    control = root / ".ytm-sync"
+    control.mkdir()
+    path = control / STATE_DB_FILENAME
+    conn = sqlite3.connect(str(path), isolation_level=None)
+    try:
+        conn.execute(
+            "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY NOT NULL, applied_at TEXT NOT NULL)"
+        )
+        for statement in state_mod._MIGRATION_1.split(";"):
+            if statement.strip():
+                conn.execute(statement)
+        conn.execute("INSERT INTO schema_migrations (version, applied_at) VALUES (1, ?)", (to_iso(T0),))
+        # v1 data that must survive the upgrade untouched.
+        conn.execute(
+            "INSERT INTO meta (key, value, updated_at) VALUES (?, ?, ?)",
+            (LEGACY_IMPORTED_META_KEY, to_iso(T0), to_iso(T0)),
+        )
+        raw_item(conn, "v1", "ready", now_iso=to_iso(T0))
+        raw_local(conn, "v1", "Artist/Album/Track.opus", size_bytes=10)
+        conn.execute(
+            "INSERT INTO sources (library_id, kind, youtube_id, url, title, origin, active, created_at, updated_at) "
+            "VALUES ('default','playlist','PL1','https://music.youtube.com/playlist?list=PL1','Road Trip','urls_txt',1,?,?)",
+            (to_iso(T0), to_iso(T0)),
+        )
+        conn.execute("INSERT INTO source_members (source_id, position, video_id) VALUES (1, 0, 'v1')")
+        conn.execute(
+            "INSERT INTO pending_control_work (library_id, kind, dedupe_key, payload_json, status, attempts, "
+            "created_at, updated_at) VALUES ('default','sync_request',?,'{\"requested_by\":\"spoticheck\"}','pending',0,?,?)",
+            (SYNC_REQUEST_DEDUPE_KEY, to_iso(T0), to_iso(T0)),
+        )
+        conn.execute(
+            "INSERT INTO publish_journal (video_id, relative_path, run_id, created_at) "
+            "VALUES ('inline','Artist/Album/Inline.opus','run-1',?)",
+            (to_iso(T0),),
+        )
+    finally:
+        conn.close()
+    return root
+
+
+def db_versions(path: Path) -> list[int]:
+    conn = sqlite3.connect(str(path))
+    try:
+        return [int(row[0]) for row in conn.execute("SELECT version FROM schema_migrations ORDER BY version")]
+    finally:
+        conn.close()
+
+
+def db_table_names(path: Path) -> set[str]:
+    conn = sqlite3.connect(str(path))
+    try:
+        return {
+            str(row[0])
+            for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
+        }
+    finally:
+        conn.close()
+
+
 def snapshot(root: Path) -> dict[str, object]:
     if not root.exists():
         return {}
@@ -154,11 +225,22 @@ class TestOpenReadWrite:
                 "pending_control_work",
                 "publish_journal",
                 "meta",
+                "replaygain_files",
             }
-            versions = conn.execute("SELECT version, applied_at FROM schema_migrations").fetchall()
-            assert len(versions) == 1
-            assert versions[0][0] == SCHEMA_VERSION == 1
-            assert versions[0][1] == to_iso(T0)
+            versions = conn.execute("SELECT version, applied_at FROM schema_migrations ORDER BY version").fetchall()
+            assert [row[0] for row in versions] == [1, 2]
+            assert SCHEMA_VERSION == 2
+            assert all(row[1] == to_iso(T0) for row in versions)
+            # v2 ledger table has an index on (library_id, status).
+            indexes = {
+                row[1]: [info[2] for info in conn.execute(f"PRAGMA index_info('{row[1]}')").fetchall()]
+                for row in conn.execute("PRAGMA index_list('replaygain_files')").fetchall()
+            }
+            assert indexes.get("idx_replaygain_status") == ["library_id", "status"]
+            assert indexes.get("sqlite_autoindex_replaygain_files_1") == ["library_id", "relative_path"]
+            # The ledger is intentionally standalone: no FK to library_items/local_files.
+            fks = conn.execute("PRAGMA foreign_key_list('replaygain_files')").fetchall()
+            assert list(fks) == []
             assert store.integrity_check() == []
         finally:
             store.close()
@@ -2702,11 +2784,11 @@ class TestReadOnlyFailClosed:
         with pytest.raises(StateError):
             StateStore.open(root, clock=lambda: T0)
 
-    def test_read_only_rejects_newer_and_older_schema_versions(self, tmp_path: Path) -> None:
+    def test_newer_schema_version_still_rejected_in_both_modes(self, tmp_path: Path) -> None:
         root, path = fresh_db(tmp_path / "newer")
         raw = raw_conn(path)
         try:
-            raw.execute("UPDATE schema_migrations SET version = 99")
+            raw.execute("INSERT INTO schema_migrations (version, applied_at) VALUES (99, 'future')")
         finally:
             raw.close()
         before = snapshot(root)
@@ -2715,17 +2797,40 @@ class TestReadOnlyFailClosed:
         assert snapshot(root) == before
         with pytest.raises(StateError, match="newer than supported"):
             StateStore.open(root, clock=lambda: T0)
+        assert snapshot(root) == before
 
-        root2, path2 = fresh_db(tmp_path / "older")
-        raw = raw_conn(path2)
+    def test_inconsistent_ancient_schema_version_fails_closed(self, tmp_path: Path) -> None:
+        # A v2-shaped DB that claims version 0 cannot be migrated (v1 tables already
+        # exist), so both modes fail closed with StateError instead of guessing.
+        root, path = fresh_db(tmp_path / "ancient")
+        raw = raw_conn(path)
         try:
-            raw.execute("UPDATE schema_migrations SET version = 0")
+            raw.execute("DELETE FROM schema_migrations")
+            raw.execute("INSERT INTO schema_migrations (version, applied_at) VALUES (0, 'ancient')")
         finally:
             raw.close()
-        before2 = snapshot(root2)
-        with pytest.raises(StateError, match="older than supported"):
-            StateStore.open(root2, read_only=True, clock=lambda: T0)
-        assert snapshot(root2) == before2
+        before = snapshot(root)
+        with pytest.raises(StateError):
+            StateStore.open(root, read_only=True, clock=lambda: T0)
+        assert snapshot(root) == before
+        with pytest.raises(StateError):
+            StateStore.open(root, clock=lambda: T0)
+        assert db_versions(path) == [0]  # failed read-write open did not record any migration
+
+    def test_read_only_rejects_missing_replaygain_table_on_v2_database(self, tmp_path: Path) -> None:
+        root, path = fresh_db(tmp_path)
+        raw = raw_conn(path)
+        try:
+            raw.execute("DROP TABLE replaygain_files")
+        finally:
+            raw.close()
+        before = snapshot(root)
+        with pytest.raises(StateError, match="missing required tables"):
+            StateStore.open(root, read_only=True, clock=lambda: T0)
+        assert snapshot(root) == before
+        with pytest.raises(StateError, match="missing required tables"):
+            StateStore.open(root, clock=lambda: T0)
+        assert snapshot(root) == before
 
     def test_read_only_rejects_unversioned_state_database(self, tmp_path: Path) -> None:
         root, path = fresh_db(tmp_path)
@@ -2751,6 +2856,770 @@ class TestReadOnlyFailClosed:
         with pytest.raises(StateError, match="missing required tables"):
             StateStore.open(root, read_only=True, clock=lambda: T0)
         assert snapshot(root) == before
+
+
+# ===========================================================================
+# Schema v2: incremental ReplayGain ledger
+# ===========================================================================
+
+
+class TestReplaygainSchemaConstraints:
+    def test_raw_roundtrip_pk_and_no_foreign_key(self, tmp_path: Path) -> None:
+        _, path = fresh_db(tmp_path)
+        conn = raw_conn(path)
+        try:
+            insert_sql = (
+                "INSERT INTO replaygain_files (library_id, relative_path, size_bytes, mtime_ns, status, scanned_at, last_error) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)"
+            )
+            # External/extra files need no library item or local file row (no FK).
+            conn.execute(insert_sql, ("default", "Artist/Album/Track.opus", 10, 111, "ok", None, None))
+            conn.execute(insert_sql, ("default", "External/loose.flac", 0, 0, "failed", to_iso(T0), "scan failed"))
+            # PK(library_id, relative_path): duplicate within a library fails, other library allowed.
+            with pytest.raises(sqlite3.IntegrityError):
+                conn.execute(insert_sql, ("default", "Artist/Album/Track.opus", 11, 222, "ok", None, None))
+            conn.execute(insert_sql, ("other", "Artist/Album/Track.opus", 11, 222, "ok", None, None))
+            assert conn.execute("SELECT COUNT(*) FROM replaygain_files").fetchone()[0] == 3
+            assert conn.execute("SELECT COUNT(*) FROM library_items").fetchone()[0] == 0
+            assert conn.execute("SELECT COUNT(*) FROM local_files").fetchone()[0] == 0
+            assert conn.execute("PRAGMA foreign_key_list('replaygain_files')").fetchall() == []
+        finally:
+            conn.close()
+
+    @pytest.mark.parametrize("status", ["", "OK", "okay", "done", "failed ", "weird"])
+    def test_invalid_status_rejected_by_schema(self, tmp_path: Path, status: str) -> None:
+        _, path = fresh_db(tmp_path)
+        conn = raw_conn(path)
+        try:
+            with pytest.raises(sqlite3.IntegrityError):
+                conn.execute(
+                    "INSERT INTO replaygain_files (library_id, relative_path, size_bytes, mtime_ns, status) VALUES ('default','A/x.opus',1,1,?)",
+                    (status,),
+                )
+            assert conn.execute("SELECT COUNT(*) FROM replaygain_files").fetchone()[0] == 0
+        finally:
+            conn.close()
+
+    def test_status_ok_and_failed_accepted(self, tmp_path: Path) -> None:
+        _, path = fresh_db(tmp_path)
+        conn = raw_conn(path)
+        try:
+            for index, status in enumerate(("ok", "failed")):
+                conn.execute(
+                    "INSERT INTO replaygain_files (library_id, relative_path, size_bytes, mtime_ns, status) VALUES ('default',?,1,1,?)",
+                    (f"A/{index}.opus", status),
+                )
+            with pytest.raises(sqlite3.IntegrityError):
+                conn.execute(
+                    "INSERT INTO replaygain_files (library_id, relative_path, size_bytes, mtime_ns, status) VALUES ('default','A/null.opus',1,1,NULL)"
+                )
+            assert conn.execute("SELECT COUNT(*) FROM replaygain_files").fetchone()[0] == 2
+        finally:
+            conn.close()
+
+    @pytest.mark.parametrize("size_bytes", [-1, -100])
+    def test_negative_size_rejected_by_schema(self, tmp_path: Path, size_bytes: int) -> None:
+        _, path = fresh_db(tmp_path)
+        conn = raw_conn(path)
+        try:
+            with pytest.raises(sqlite3.IntegrityError):
+                conn.execute(
+                    "INSERT INTO replaygain_files (library_id, relative_path, size_bytes, mtime_ns, status) VALUES ('default','A/x.opus',?,1,'ok')",
+                    (size_bytes,),
+                )
+        finally:
+            conn.close()
+
+    def test_not_null_and_primary_key_columns_enforced(self, tmp_path: Path) -> None:
+        _, path = fresh_db(tmp_path)
+        conn = raw_conn(path)
+        try:
+            bad_rows = [
+                ("default", "A/x.opus", "NULL", "1", "'ok'"),
+                ("default", "A/x.opus", "1", "NULL", "'ok'"),
+                ("default", "A/x.opus", "1", "1", "NULL"),
+                ("NULL", "A/x.opus", "1", "1", "'ok'"),
+                ("default", "NULL", "1", "1", "'ok'"),
+            ]
+            for library_id, rel, size, mtime, status in bad_rows:
+                lib_sql = "NULL" if library_id == "NULL" else "?"
+                rel_sql = "NULL" if rel == "NULL" else "?"
+                params = tuple(v for v in (library_id, rel) if v != "NULL")
+                with pytest.raises(sqlite3.IntegrityError):
+                    conn.execute(
+                        f"INSERT INTO replaygain_files (library_id, relative_path, size_bytes, mtime_ns, status) "
+                        f"VALUES ({lib_sql}, {rel_sql}, {size}, {mtime}, {status})",
+                        params,
+                    )
+            # Explicit nullable columns accept NULL; zero file facts are valid.
+            conn.execute(
+                "INSERT INTO replaygain_files (library_id, relative_path, size_bytes, mtime_ns, status, scanned_at, last_error) "
+                "VALUES ('default','A/zero.opus',0,0,'ok',NULL,NULL)"
+            )
+            assert conn.execute("SELECT COUNT(*) FROM replaygain_files").fetchone()[0] == 1
+        finally:
+            conn.close()
+
+    @pytest.mark.parametrize(
+        "bad_path",
+        [
+            "",
+            "   ",
+            "/abs/Track.opus",
+            "../escape.opus",
+            "a/../b.opus",
+            "a/..",
+            "..",
+            ".",
+            "C:\\Music\\Track.opus",
+            "C:/Music/Track.opus",
+            "c:Track.opus",
+            "Artist\\Album\\Track.opus",
+            "./Artist/Track.opus",
+            "Artist/./Track.opus",
+            "Artist//Album/Track.opus",
+            "Artist/Album/Track.opus/",
+        ],
+    )
+    def test_relative_path_check_rejects_unsafe(self, tmp_path: Path, bad_path: str) -> None:
+        _, path = fresh_db(tmp_path)
+        conn = raw_conn(path)
+        try:
+            with pytest.raises(sqlite3.IntegrityError):
+                conn.execute(
+                    "INSERT INTO replaygain_files (library_id, relative_path, size_bytes, mtime_ns, status) VALUES ('default',?,1,1,'ok')",
+                    (bad_path,),
+                )
+            assert conn.execute("SELECT COUNT(*) FROM replaygain_files").fetchone()[0] == 0
+        finally:
+            conn.close()
+
+    @pytest.mark.parametrize(
+        "good_path",
+        [
+            "Track.opus",
+            "Artist/Album/Artist - Title.opus",
+            "External/loose.flac",
+            "...",
+            ".hidden/Track.opus",
+            "Artist/..hidden/Track.opus",
+            "Artist/Album/Track (2).opus",
+        ],
+    )
+    def test_valid_paths_accepted(self, tmp_path: Path, good_path: str) -> None:
+        _, path = fresh_db(tmp_path)
+        conn = raw_conn(path)
+        try:
+            conn.execute(
+                "INSERT INTO replaygain_files (library_id, relative_path, size_bytes, mtime_ns, status) VALUES ('default',?,1,1,'ok')",
+                (good_path,),
+            )
+            assert conn.execute("SELECT relative_path FROM replaygain_files").fetchone()[0] == good_path
+        finally:
+            conn.close()
+
+
+class TestReplaygainLedger:
+    def test_roundtrip_list_get_order_and_defaults(self, tmp_path: Path) -> None:
+        root = tmp_path / "root"
+        with StateStore.open(root, clock=lambda: T0) as store:
+            store.update_replaygain_files(
+                [
+                    ReplaygainRecord("B/two.opus", 20, 222),
+                    ReplaygainRecord("A/one.opus", 10, 111, status="failed", last_error="rsgain exploded", scanned_at=at(5)),
+                    ReplaygainRecord("Artist\\Album\\Three.opus", 0, 0, status=ReplaygainStatus.OK, scanned_at=None),
+                ],
+                now=T0,
+            )
+            rows = store.list_replaygain_files()
+            assert [r.relative_path for r in rows] == ["A/one.opus", "Artist/Album/Three.opus", "B/two.opus"]
+            by_path = {r.relative_path: r for r in rows}
+            assert by_path["A/one.opus"] == ReplaygainRecord(
+                "A/one.opus", 10, 111, status="failed", last_error="rsgain exploded", scanned_at=at(5)
+            )
+            assert by_path["B/two.opus"] == ReplaygainRecord("B/two.opus", 20, 222, scanned_at=T0)
+            assert by_path["B/two.opus"].scanned_at == T0
+            assert by_path["B/two.opus"].scanned_at.tzinfo is timezone.utc
+            assert by_path["B/two.opus"].last_error is None
+            assert by_path["B/two.opus"].status == ReplaygainStatus.OK
+            assert by_path["B/two.opus"].status == "ok"
+            assert by_path["B/two.opus"].library_id == "default"
+            assert by_path["Artist/Album/Three.opus"].size_bytes == 0
+            assert by_path["Artist/Album/Three.opus"].mtime_ns == 0
+            # get normalises valid input and returns None for absent/unsafe input.
+            assert store.get_replaygain_file("A/one.opus").status == "failed"
+            assert store.get_replaygain_file("Artist\\Album\\Three.opus") == by_path["Artist/Album/Three.opus"]
+            assert store.get_replaygain_file("Missing/none.opus") is None
+            for bad in ("", "   ", "../escape.opus", "/abs/x.opus", "C:\\x.opus", "a/../b.opus"):
+                assert store.get_replaygain_file(bad) is None
+            assert store.integrity_check() == []
+            assert store.list_items() == []  # ledger is independent of library items
+
+    def test_upsert_conflict_replaces_all_fields_and_ok_forces_no_error(self, tmp_path: Path) -> None:
+        root = tmp_path / "root"
+        with StateStore.open(root, clock=lambda: T0) as store:
+            store.update_replaygain_files([ReplaygainRecord("A/x.opus", 10, 111)], now=T0)
+            initial = store.get_replaygain_file("A/x.opus")
+            assert initial == ReplaygainRecord("A/x.opus", 10, 111, scanned_at=T0)
+            # Replace every fact: ok -> failed with error and explicit scanned_at.
+            store.update_replaygain_files(
+                [ReplaygainRecord("A/x.opus", 12, 222, status=ReplaygainStatus.FAILED, last_error="scan failed", scanned_at=at(9))],
+                now=at(10),
+            )
+            failed = store.get_replaygain_file("A/x.opus")
+            assert failed == ReplaygainRecord(
+                "A/x.opus", 12, 222, status="failed", last_error="scan failed", scanned_at=at(9)
+            )
+            assert failed.scanned_at == at(9)
+            assert [r.relative_path for r in store.list_replaygain_files()] == ["A/x.opus"]
+            # failed -> ok: stale error is forced to None; scanned_at None defaults to now.
+            store.update_replaygain_files(
+                [ReplaygainRecord("A/x.opus", 12, 333, status="ok", last_error="stale error", scanned_at=None)],
+                now=at(20),
+            )
+            fixed = store.get_replaygain_file("A/x.opus")
+            assert fixed == ReplaygainRecord("A/x.opus", 12, 333, status="ok", last_error=None, scanned_at=at(20))
+            assert fixed.last_error is None
+            assert fixed.status == "ok"
+            # failed with default scanned_at -> now; empty error string normalises to None.
+            store.update_replaygain_files(
+                [ReplaygainRecord("A/x.opus", 99, 444, status="failed", last_error="")], now=at(30)
+            )
+            degraded = store.get_replaygain_file("A/x.opus")
+            assert degraded == ReplaygainRecord("A/x.opus", 99, 444, status="failed", last_error=None, scanned_at=at(30))
+            # Non-UTC aware scanned_at is stored/read as aware UTC.
+            plus_two = timezone(timedelta(hours=2))
+            scanned_local = datetime(2026, 1, 2, 5, 10, 0, tzinfo=plus_two)
+            scanned_utc = scanned_local.astimezone(timezone.utc)
+            store.update_replaygain_files(
+                [ReplaygainRecord("TZ/x.opus", 1, 2, scanned_at=scanned_local)], now=at(40)
+            )
+            tz_row = store.get_replaygain_file("TZ/x.opus")
+            assert tz_row.scanned_at == scanned_utc
+            assert tz_row.scanned_at.tzinfo is timezone.utc
+            raw_value = store.connection.execute(
+                "SELECT scanned_at FROM replaygain_files WHERE relative_path = 'TZ/x.opus'"
+            ).fetchone()[0]
+            assert raw_value == to_iso(scanned_utc)
+            assert store.integrity_check() == []
+
+    def test_duplicate_upsert_paths_last_wins_after_normalisation(self, tmp_path: Path) -> None:
+        root = tmp_path / "root"
+        with StateStore.open(root, clock=lambda: T0) as store:
+            store.update_replaygain_files(
+                [
+                    ReplaygainRecord("A/x.opus", 1, 11, status="ok"),
+                    ReplaygainRecord("B/y.opus", 2, 22, status="failed", last_error="boom"),
+                    ReplaygainRecord("A\\x.opus", 3, 33, status="failed", last_error="last"),
+                    ReplaygainRecord("./A//x.opus", 4, 44, status="ok", last_error="ignored", scanned_at=at(7)),
+                ],
+                now=at(5),
+            )
+            rows = store.list_replaygain_files()
+            assert [r.relative_path for r in rows] == ["A/x.opus", "B/y.opus"]
+            winner = store.get_replaygain_file("A/x.opus")
+            assert winner == ReplaygainRecord("A/x.opus", 4, 44, status="ok", last_error=None, scanned_at=at(7))
+            assert len(rows) == 2
+            assert store.integrity_check() == []
+
+    def test_prune_idempotent_and_upserts_apply_before_deletes(self, tmp_path: Path) -> None:
+        root = tmp_path / "root"
+        with StateStore.open(root, clock=lambda: T0) as store:
+            store.update_replaygain_files(
+                [
+                    ReplaygainRecord("A/one.opus", 1, 1),
+                    ReplaygainRecord("A/two.opus", 2, 2),
+                    ReplaygainRecord("B/three.opus", 3, 3),
+                ],
+                now=T0,
+            )
+            store.update_replaygain_files(delete_paths=["A/one.opus", "A/missing.opus"], now=at(1))
+            assert [r.relative_path for r in store.list_replaygain_files()] == ["A/two.opus", "B/three.opus"]
+            # Delete paths are normalised too; repeated deletes are idempotent.
+            store.update_replaygain_files(delete_paths=["A\\two.opus", "A/two.opus"], now=at(2))
+            assert [r.relative_path for r in store.list_replaygain_files()] == ["B/three.opus"]
+            store.update_replaygain_files(delete_paths=["B/three.opus"], now=at(3))
+            assert store.list_replaygain_files() == []
+            store.update_replaygain_files(delete_paths=["never/existed.opus"], now=at(4))
+            assert store.list_replaygain_files() == []
+            # A path in both upserts and delete_paths ends up deleted (upserts then deletes).
+            store.update_replaygain_files(
+                [
+                    ReplaygainRecord("C/four.opus", 4, 4),
+                    ReplaygainRecord("D/five.opus", 5, 5),
+                    ReplaygainRecord("E/six.opus", 6, 6, status="failed", last_error="boom"),
+                ],
+                delete_paths=["C/four.opus", "E/six.opus"],
+                now=at(5),
+            )
+            assert store.list_replaygain_files() == [ReplaygainRecord("D/five.opus", 5, 5, scanned_at=at(5))]
+            # Upserting an existing path + adding another, pruning a third in one call.
+            store.update_replaygain_files(
+                [
+                    ReplaygainRecord("D/five.opus", 55, 555, status="ok"),
+                    ReplaygainRecord("F/seven.opus", 7, 7),
+                ],
+                delete_paths=[],
+                now=at(6),
+            )
+            store.update_replaygain_files(
+                [ReplaygainRecord("D/five.opus", 555, 5555, status="failed", last_error="retry")],
+                delete_paths=["F/seven.opus", "G/missing.opus"],
+                now=at(7),
+            )
+            assert store.list_replaygain_files() == [
+                ReplaygainRecord("D/five.opus", 555, 5555, status="failed", last_error="retry", scanned_at=at(7))
+            ]
+            # Empty call is a no-op; None arguments are treated as empty sequences.
+            store.update_replaygain_files(now=at(8))
+            store.update_replaygain_files(None, delete_paths=None, now=at(8))
+            assert store.list_replaygain_files() == [
+                ReplaygainRecord("D/five.opus", 555, 5555, status="failed", last_error="retry", scanned_at=at(7))
+            ]
+            assert store.integrity_check() == []
+
+    def test_invalid_inputs_are_rejected_atomically(self, tmp_path: Path) -> None:
+        root = tmp_path / "root"
+        with StateStore.open(root, clock=lambda: T0) as store:
+            store.update_replaygain_files(
+                [ReplaygainRecord("A/existing.opus", 10, 111, status="failed", last_error="old")], now=T0
+            )
+            before = store.list_replaygain_files()
+            cases: list[tuple[object, type[BaseException]]] = [
+                ([ReplaygainRecord("A/new.opus", 1, 1), ReplaygainRecord("A/bad.opus", -1, 2)], ValueError),
+                ([ReplaygainRecord("A/new.opus", 1, 1), ReplaygainRecord("A/bad.opus", 2, -2)], ValueError),
+                ([ReplaygainRecord("A/new.opus", 1, 1), ReplaygainRecord("A/bad.opus", True, 2)], TypeError),
+                ([ReplaygainRecord("A/new.opus", 1, 1), ReplaygainRecord("A/bad.opus", 2, True)], TypeError),
+                ([ReplaygainRecord("A/new.opus", 1, 1), ReplaygainRecord("A/bad.opus", 2.0, 2)], TypeError),
+                ([ReplaygainRecord("A/new.opus", 1, 1), ReplaygainRecord("A/bad.opus", 2, 2.0)], TypeError),
+                ([ReplaygainRecord("A/new.opus", 1, 1), ReplaygainRecord("A/bad.opus", 2, 2, status="weird")], ValueError),
+                ([ReplaygainRecord("A/new.opus", 1, 1), ReplaygainRecord("A/bad.opus", 2, 2, status="OK")], ValueError),
+                ([ReplaygainRecord("A/new.opus", 1, 1), ReplaygainRecord("A/bad.opus", 2, 2, status="done")], ValueError),
+                ([ReplaygainRecord("A/new.opus", 1, 1), ReplaygainRecord("A/bad.opus", 2, 2, status=123)], TypeError),
+                ([ReplaygainRecord("A/new.opus", 1, 1), ReplaygainRecord("A/bad.opus", 2, 2, last_error=123)], TypeError),
+                ([ReplaygainRecord("A/new.opus", 1, 1), ReplaygainRecord("A/bad.opus", 2, 2, scanned_at="now")], TypeError),
+                (
+                    [ReplaygainRecord("A/new.opus", 1, 1), ReplaygainRecord("A/bad.opus", 2, 2, library_id="other")],
+                    ValueError,
+                ),
+                ([ReplaygainRecord("A/new.opus", 1, 1), ReplaygainRecord("../escape.opus", 2, 2)], UnsafePathError),
+                ([ReplaygainRecord("A/new.opus", 1, 1), ReplaygainRecord("/abs.opus", 2, 2)], UnsafePathError),
+                ([ReplaygainRecord("A/new.opus", 1, 1), ReplaygainRecord("", 2, 2)], UnsafePathError),
+                ([ReplaygainRecord("A/new.opus", 1, 1), ReplaygainRecord("   ", 2, 2)], UnsafePathError),
+                ([ReplaygainRecord("A/new.opus", 1, 1), ReplaygainRecord("C:\\x.opus", 2, 2)], UnsafePathError),
+                ([ReplaygainRecord("A/new.opus", 1, 1), ReplaygainRecord("A/x.opus", 2**63, 2)], ValueError),
+                ([ReplaygainRecord("A/new.opus", 1, 1), ReplaygainRecord("A/x.opus", 2, 2**63)], ValueError),
+                ([ReplaygainRecord("A/new.opus", 1, 1), "not-a-record"], TypeError),
+                ("not-a-sequence", TypeError),
+                ({"A/x.opus": 1}, TypeError),
+                (42, TypeError),
+            ]
+            for upserts, exc_type in cases:
+                with pytest.raises(exc_type):
+                    store.update_replaygain_files(upserts, now=at(5))  # type: ignore[arg-type]
+                assert store.list_replaygain_files() == before
+            # Invalid delete paths / delete-path containers also abort before any upsert applies.
+            bad_deletes: list[tuple[object, type[BaseException]]] = [
+                (["../escape.opus"], UnsafePathError),
+                (["/abs.opus"], UnsafePathError),
+                ([""], UnsafePathError),
+                (["   "], UnsafePathError),
+                (["C:\\x.opus"], UnsafePathError),
+                (["A/ok.opus", "../escape.opus"], UnsafePathError),
+                (123, TypeError),
+                ([123], TypeError),
+                ([None], TypeError),
+                ("A/existing.opus", TypeError),  # a bare string is not a sequence of paths
+                ({"A/existing.opus": True}, TypeError),  # mappings are not path sequences
+            ]
+            for delete_paths, exc_type in bad_deletes:
+                with pytest.raises(exc_type):
+                    store.update_replaygain_files(
+                        [ReplaygainRecord("A/new.opus", 1, 1)], delete_paths=delete_paths, now=at(6)  # type: ignore[arg-type]
+                    )
+                assert store.list_replaygain_files() == before
+            # Atomicity when a valid delete is mixed with an invalid upsert: nothing happens.
+            with pytest.raises(ValueError):
+                store.update_replaygain_files(
+                    [ReplaygainRecord("A/new.opus", 1, 1), ReplaygainRecord("A/bad.opus", -1, 2)],
+                    delete_paths=["A/existing.opus"],
+                    now=at(7),
+                )
+            assert store.list_replaygain_files() == before
+            assert store.integrity_check() == []
+
+    def test_ledger_is_independent_of_library_items_and_local_files(self, tmp_path: Path) -> None:
+        root = tmp_path / "root"
+        with StateStore.open(root, clock=lambda: T0) as store:
+            # Ledger rows for paths that have no library item/local file at all.
+            store.update_replaygain_files(
+                [
+                    ReplaygainRecord("External/loose.flac", 100, 1000),
+                    ReplaygainRecord("Artist/Album/Track.opus", 10, 111, status="failed", last_error="bad"),
+                ],
+                now=T0,
+            )
+            assert store.list_items() == []
+            assert store.list_local_files() == []
+            assert store.integrity_check() == []
+            # Publishing an item adds a local file but does not touch the ledger.
+            store.record_ready("v1", local("v1", "Artist/Album/Track.opus", size_bytes=10), now=at(1))
+            assert store.get_replaygain_file("Artist/Album/Track.opus").status == "failed"
+            # Tombstoning/deleting the item removes local_files but keeps the ledger (no FK).
+            store.record_tombstone("v1", relative_path=None, reason="del", now=at(2))
+            assert store.get_local_file("v1") is None
+            assert store.get_replaygain_file("Artist/Album/Track.opus") == ReplaygainRecord(
+                "Artist/Album/Track.opus", 10, 111, status="failed", last_error="bad", scanned_at=T0
+            )
+            store.delete_item("v1")
+            assert [r.relative_path for r in store.list_replaygain_files()] == [
+                "Artist/Album/Track.opus",
+                "External/loose.flac",
+            ]
+            assert store.integrity_check() == []
+
+    def test_prune_after_file_change_keeps_unaffected_rows(self, tmp_path: Path) -> None:
+        # Simulates maintenance: ok rows matching unchanged facts are kept; changed
+        # paths are re-upserted; pruned paths are removed, all in one call.
+        root = tmp_path / "root"
+        with StateStore.open(root, clock=lambda: T0) as store:
+            store.update_replaygain_files(
+                [
+                    ReplaygainRecord("A/unchanged.opus", 10, 100),
+                    ReplaygainRecord("A/changed.opus", 20, 200),
+                    ReplaygainRecord("A/removed.opus", 30, 300),
+                    ReplaygainRecord("A/failed.opus", 40, 400, status="failed", last_error="bad scan"),
+                ],
+                now=T0,
+            )
+            store.update_replaygain_files(
+                [
+                    ReplaygainRecord("A/changed.opus", 21, 201),
+                    ReplaygainRecord("A/new.opus", 50, 500),
+                    ReplaygainRecord("A/failed.opus", 41, 401, status="ok", last_error="stale"),
+                ],
+                delete_paths=["A/removed.opus"],
+                now=at(60),
+            )
+            rows = store.list_replaygain_files()
+            assert [r.relative_path for r in rows] == ["A/changed.opus", "A/failed.opus", "A/new.opus", "A/unchanged.opus"]
+            by_path = {r.relative_path: r for r in rows}
+            assert by_path["A/unchanged.opus"] == ReplaygainRecord("A/unchanged.opus", 10, 100, scanned_at=T0)
+            assert by_path["A/changed.opus"] == ReplaygainRecord("A/changed.opus", 21, 201, scanned_at=at(60))
+            assert by_path["A/new.opus"] == ReplaygainRecord("A/new.opus", 50, 500, scanned_at=at(60))
+            assert by_path["A/failed.opus"] == ReplaygainRecord("A/failed.opus", 41, 401, scanned_at=at(60))
+            assert store.get_replaygain_file("A/removed.opus") is None
+            assert store.integrity_check() == []
+
+
+class TestReplaygainReadOnly:
+    def _seed_v2(self, root: Path) -> None:
+        with StateStore.open(root, clock=lambda: T0) as rw:
+            rw.record_ready("v1", local("v1", "A/v1.opus", size_bytes=10), now=T0)
+            rw.update_replaygain_files(
+                [
+                    ReplaygainRecord("A/v1.opus", 10, 100),
+                    ReplaygainRecord("External/e.opus", 20, 200, status="failed", last_error="bad", scanned_at=at(1)),
+                ],
+                now=T0,
+            )
+
+    def test_existing_v2_read_only_reads_and_simulates_without_disk_writes(self, tmp_path: Path) -> None:
+        root = tmp_path / "root"
+        root.mkdir()
+        self._seed_v2(root)
+        before = snapshot(root)
+        with StateStore.open(root, read_only=True, clock=lambda: at(50)) as ro:
+            assert ro.read_only is True and ro.in_memory is True and ro.writable is True
+            assert ro.is_new is False
+            assert ro.list_replaygain_files() == [
+                ReplaygainRecord("A/v1.opus", 10, 100, scanned_at=T0),
+                ReplaygainRecord("External/e.opus", 20, 200, status="failed", last_error="bad", scanned_at=at(1)),
+            ]
+            assert ro.get_replaygain_file("External/e.opus").status == "failed"
+            # Simulated incremental updates/prunes stay in the in-memory working copy.
+            ro.update_replaygain_files(
+                [
+                    ReplaygainRecord("A/v1.opus", 11, 100, status="ok"),
+                    ReplaygainRecord("New/n.opus", 30, 300),
+                ],
+                delete_paths=["External/e.opus"],
+                now=at(50),
+            )
+            assert [r.relative_path for r in ro.list_replaygain_files()] == ["A/v1.opus", "New/n.opus"]
+            assert ro.get_replaygain_file("External/e.opus") is None
+            assert ro.get_replaygain_file("A/v1.opus") == ReplaygainRecord("A/v1.opus", 11, 100, scanned_at=at(50))
+            assert ro.integrity_check() == []
+            assert snapshot(root) == before
+        assert snapshot(root) == before
+        # Reopen read-only: original ledger, simulation discarded.
+        with StateStore.open(root, read_only=True, clock=lambda: at(60)) as ro2:
+            assert ro2.list_replaygain_files() == [
+                ReplaygainRecord("A/v1.opus", 10, 100, scanned_at=T0),
+                ReplaygainRecord("External/e.opus", 20, 200, status="failed", last_error="bad", scanned_at=at(1)),
+            ]
+        assert snapshot(root) == before
+        # Read-write reopen also sees the original ledger.
+        with StateStore.open(root, clock=lambda: at(70)) as rw:
+            assert [r.relative_path for r in rw.list_replaygain_files()] == ["A/v1.opus", "External/e.opus"]
+            assert rw.get_replaygain_file("A/v1.opus").size_bytes == 10
+            assert rw.get_replaygain_file("External/e.opus").status == "failed"
+            rw.update_replaygain_files([], delete_paths=["External/e.opus"], now=at(71))
+            assert [r.relative_path for r in rw.list_replaygain_files()] == ["A/v1.opus"]
+
+    def test_read_only_absent_db_ledger_is_memory_only(self, tmp_path: Path) -> None:
+        root = tmp_path / "missing-root"
+        with StateStore.open(root, read_only=True, clock=lambda: at(5)) as ro:
+            assert ro.is_new is True and ro.in_memory is True and ro.writable is True
+            assert ro.list_replaygain_files() == []
+            ro.update_replaygain_files(
+                [
+                    ReplaygainRecord("External/x.flac", 10, 100),
+                    ReplaygainRecord("Artist/Album/Track.opus", 20, 200, status="failed", last_error="boom"),
+                ],
+                now=at(5),
+            )
+            assert [r.relative_path for r in ro.list_replaygain_files()] == ["Artist/Album/Track.opus", "External/x.flac"]
+            assert ro.get_replaygain_file("External/x.flac") == ReplaygainRecord("External/x.flac", 10, 100, scanned_at=at(5))
+            ro.update_replaygain_files([ReplaygainRecord("External/x.flac", 11, 101)], delete_paths=["Artist/Album/Track.opus"], now=at(6))
+            assert ro.list_replaygain_files() == [ReplaygainRecord("External/x.flac", 11, 101, scanned_at=at(6))]
+            assert ro.integrity_check() == []
+        assert not root.exists()
+        with StateStore.open(root, read_only=True, clock=lambda: at(10)) as fresh:
+            assert fresh.is_new is True
+            assert fresh.list_replaygain_files() == []
+        assert not root.exists()
+
+    def test_ledger_simulation_under_active_audit_guard_touches_nothing(self, tmp_path: Path) -> None:
+        from ytm_sync.adapters.fs import ReadOnlyAuditGuard
+
+        root = tmp_path / "root"
+        root.mkdir()
+        self._seed_v2(root)
+        before = snapshot(root)
+        guard = ReadOnlyAuditGuard(active=False)
+        try:
+            guard.activate()
+            with StateStore.open(root, read_only=True, clock=lambda: at(80)) as ro:
+                ro.update_replaygain_files(
+                    [
+                        ReplaygainRecord("A/v1.opus", 10, 101, status="ok"),
+                        ReplaygainRecord("A/v1.opus", 10, 102, status="failed", last_error="retry later"),
+                        ReplaygainRecord("Artist/Album/Extra.opus", 77, 777),
+                    ],
+                    delete_paths=["External/e.opus"],
+                    now=at(80),
+                )
+                rows = ro.list_replaygain_files()
+                assert [r.relative_path for r in rows] == ["A/v1.opus", "Artist/Album/Extra.opus"]
+                assert rows[0] == ReplaygainRecord("A/v1.opus", 10, 102, status="failed", last_error="retry later", scanned_at=at(80))
+                assert ro.integrity_check() == []
+                assert snapshot(root) == before
+        finally:
+            guard.deactivate()
+        assert snapshot(root) == before
+        with StateStore.open(root, read_only=True, clock=lambda: at(90)) as again:
+            assert [r.relative_path for r in again.list_replaygain_files()] == ["A/v1.opus", "External/e.opus"]
+            assert again.get_replaygain_file("A/v1.opus").mtime_ns == 100
+
+
+class TestReplaygainMigration:
+    def test_v1_fixture_really_is_v1(self, tmp_path: Path) -> None:
+        root = make_v1_db(tmp_path)
+        path = db_path(root)
+        assert SCHEMA_VERSION == 2
+        assert db_versions(path) == [1]
+        tables = db_table_names(path)
+        assert "library_items" in tables and "meta" in tables
+        assert "replaygain_files" not in tables
+        assert not (path.parent / (STATE_DB_FILENAME + "-wal")).exists()
+
+    def test_read_write_existing_v1_applies_v2_preserving_data(self, tmp_path: Path) -> None:
+        root = make_v1_db(tmp_path)
+        path = db_path(root)
+        with StateStore.open(root, clock=lambda: at(100)) as store:
+            assert store.is_new is False
+            assert store.read_only is False and store.in_memory is False and store.writable is True
+            rows = store.connection.execute(
+                "SELECT version, applied_at FROM schema_migrations ORDER BY version"
+            ).fetchall()
+            assert [tuple(row) for row in rows] == [(1, to_iso(T0)), (2, to_iso(at(100)))]
+            assert "replaygain_files" in db_table_names(path)
+            # v1 data survived untouched.
+            item = store.get_item("v1")
+            assert item.state is ItemState.READY
+            assert item.created_at == T0 and item.state_changed_at == T0
+            lf = store.get_local_file("v1")
+            assert lf == local("v1", "Artist/Album/Track.opus", size_bytes=10)
+            assert store.legacy_imported == to_iso(T0)
+            src = store.get_source(1)
+            assert src is not None and src.youtube_id == "PL1" and src.title == "Road Trip"
+            assert src.origin == "urls_txt" and src.active is True and src.config == {}
+            assert [m.video_id for m in store.get_source_members(1)] == ["v1"]
+            pending = store.get_pending_work(WorkKind.SYNC_REQUEST, "sync")
+            assert pending is not None and pending.payload == {"requested_by": "spoticheck"}
+            assert pending.status is WorkStatus.PENDING
+            assert [e.video_id for e in store.list_publish_journal()] == ["inline"]
+            assert store.list_replaygain_files() == []
+            assert store.integrity_check() == []
+            # New ledger usable immediately after migration.
+            store.update_replaygain_files([ReplaygainRecord("Artist/Album/Track.opus", 10, 111)], now=at(101))
+            assert store.get_replaygain_file("Artist/Album/Track.opus") == ReplaygainRecord(
+                "Artist/Album/Track.opus", 10, 111, scanned_at=at(101)
+            )
+            assert store.integrity_check() == []
+        assert db_versions(path) == [1, 2]
+        assert "replaygain_files" in db_table_names(path)
+        # Persisted upgraded DB reopens read-only and read-write.
+        with StateStore.open(root, read_only=True, clock=lambda: at(200)) as ro:
+            assert ro.is_new is False and ro.in_memory is True
+            assert ro.list_replaygain_files() == [ReplaygainRecord("Artist/Album/Track.opus", 10, 111, scanned_at=at(101))]
+            assert ro.get_item("v1").state is ItemState.READY
+            assert ro.legacy_imported == to_iso(T0)
+            assert ro.integrity_check() == []
+        with StateStore.open(root, clock=lambda: at(300)) as again:
+            assert again.is_new is False
+            assert again.get_item("v1").state is ItemState.READY
+            assert again.get_replaygain_file("Artist/Album/Track.opus").mtime_ns == 111
+            assert [e.video_id for e in again.list_publish_journal()] == ["inline"]
+
+    def test_read_only_existing_v1_migrates_snapshot_in_memory_only(self, tmp_path: Path) -> None:
+        root = make_v1_db(tmp_path)
+        path = db_path(root)
+        before = snapshot(root)
+        assert db_versions(path) == [1]
+        assert "replaygain_files" not in db_table_names(path)
+
+        with StateStore.open(root, read_only=True, clock=lambda: at(100)) as ro:
+            assert ro.read_only is True and ro.in_memory is True and ro.writable is True
+            assert ro.is_new is False
+            assert ro.db_path == path
+            # The in-memory copy was upgraded to v2; the migration row uses the clock.
+            rows = [tuple(row) for row in ro.connection.execute("SELECT version, applied_at FROM schema_migrations ORDER BY version")]
+            assert rows == [(1, to_iso(T0)), (2, to_iso(at(100)))]
+            assert "replaygain_files" in ro._table_names(ro.connection)
+            # All v1 data is readable through the normal API.
+            assert [i.video_id for i in ro.list_items()] == ["v1"]
+            assert ro.get_local_file("v1").relative_path == "Artist/Album/Track.opus"
+            assert ro.legacy_imported == to_iso(T0)
+            assert [m.video_id for m in ro.get_source_members(1)] == ["v1"]
+            assert ro.get_pending_work(WorkKind.SYNC_REQUEST, "sync").payload == {"requested_by": "spoticheck"}
+            assert [e.video_id for e in ro.list_publish_journal()] == ["inline"]
+            assert ro.list_replaygain_files() == []
+            # Simulate incremental ReplayGain writes on the migrated in-memory copy.
+            ro.update_replaygain_files(
+                [
+                    ReplaygainRecord("Artist/Album/Track.opus", 10, 111),
+                    ReplaygainRecord("External/loose.flac", 20, 222, status="failed", last_error="scan error", scanned_at=at(105)),
+                ],
+                now=at(101),
+            )
+            assert [r.relative_path for r in ro.list_replaygain_files()] == ["Artist/Album/Track.opus", "External/loose.flac"]
+            assert ro.get_replaygain_file("External/loose.flac").last_error == "scan error"
+            ro.update_replaygain_files(delete_paths=["External/loose.flac"], now=at(102))
+            assert [r.relative_path for r in ro.list_replaygain_files()] == ["Artist/Album/Track.opus"]
+            assert ro.integrity_check() == []
+            assert snapshot(root) == before  # no disk writes while open
+        assert snapshot(root) == before
+        # On disk the database is still v1: no v2 table, no migration row, no sidecars.
+        assert db_versions(path) == [1]
+        assert "replaygain_files" not in db_table_names(path)
+        assert not (path.parent / (STATE_DB_FILENAME + "-wal")).exists()
+        assert not (path.parent / (STATE_DB_FILENAME + "-shm")).exists()
+
+        # A second read-only open migrates its own fresh snapshot; earlier simulation is discarded.
+        with StateStore.open(root, read_only=True, clock=lambda: at(200)) as ro2:
+            assert ro2.is_new is False
+            assert ro2.list_replaygain_files() == []
+            assert ro2.get_item("v1").state is ItemState.READY
+            assert ro2.integrity_check() == []
+            ro2.update_replaygain_files([ReplaygainRecord("Sim/one.opus", 1, 2)], now=at(201))
+            assert [r.relative_path for r in ro2.list_replaygain_files()] == ["Sim/one.opus"]
+        assert snapshot(root) == before
+        assert db_versions(path) == [1]
+
+        # A later read-write open performs the real upgrade on disk.
+        with StateStore.open(root, clock=lambda: at(300)) as rw:
+            assert rw.is_new is False
+            assert [r.relative_path for r in rw.list_replaygain_files()] == []
+            assert rw.get_item("v1").state is ItemState.READY
+            rw.update_replaygain_files([ReplaygainRecord("Artist/Album/Track.opus", 10, 111)], now=at(301))
+            assert rw.integrity_check() == []
+        assert db_versions(path) == [1, 2]
+        assert "replaygain_files" in db_table_names(path)
+        with StateStore.open(root, read_only=True, clock=lambda: at(400)) as ro3:
+            assert ro3.is_new is False
+            assert ro3.list_replaygain_files() == [ReplaygainRecord("Artist/Album/Track.opus", 10, 111, scanned_at=at(301))]
+            assert ro3.get_item("v1").state is ItemState.READY
+            assert ro3.legacy_imported == to_iso(T0)
+            assert ro3.integrity_check() == []
+
+    def test_read_only_v1_with_nonempty_wal_still_fails_closed(self, tmp_path: Path) -> None:
+        root = make_v1_db(tmp_path)
+        path = db_path(root)
+        wal = path.parent / (STATE_DB_FILENAME + "-wal")
+        wal.write_bytes(b"non-empty-wal")
+        before = snapshot(root)
+        with pytest.raises(StateError, match="WAL"):
+            StateStore.open(root, read_only=True, clock=lambda: T0)
+        assert snapshot(root) == before
+        assert db_versions(path) == [1]
+        assert "replaygain_files" not in db_table_names(path)
+
+
+class TestReplaygainIntegrity:
+    def test_injected_replaygain_constraint_violations_are_reported(self, tmp_path: Path) -> None:
+        root = tmp_path / "root"
+        with StateStore.open(root, clock=lambda: T0) as store:
+            store.update_replaygain_files([ReplaygainRecord("A/ok.opus", 10, 100)], now=T0)
+            assert store.integrity_check() == []
+        path = db_path(root)
+        raw = raw_conn(path, ignore_checks=True)
+        try:
+            raw.execute(
+                "INSERT INTO replaygain_files (library_id, relative_path, size_bytes, mtime_ns, status, scanned_at, last_error) "
+                "VALUES ('default', 'A/badstatus.opus', -1, -9, 'weird', NULL, NULL)"
+            )
+            raw.execute(
+                "INSERT INTO replaygain_files (library_id, relative_path, size_bytes, mtime_ns, status, scanned_at, last_error) "
+                "VALUES ('default', '../escaped.opus', 1, 1, 'ok', NULL, NULL)"
+            )
+            raw.execute("UPDATE replaygain_files SET size_bytes = -3 WHERE relative_path = 'A/ok.opus'")
+        finally:
+            raw.close()
+        with StateStore.open(root, clock=lambda: T0) as store:
+            issues = store.integrity_check()
+            text = "\n".join(issues)
+            for label in (
+                "replaygain_files.status",
+                "replaygain_files.size_bytes",
+                "replaygain_files.mtime_ns",
+                "replaygain_files.relative_path",
+            ):
+                assert label in text, f"expected violation for {label}; got:\n{text}"
+            # Typed mapping of the invalid status raises StateError rather than coercing.
+            with pytest.raises(StateError):
+                store.get_replaygain_file("A/badstatus.opus")
+            with pytest.raises(StateError):
+                store.list_replaygain_files()
+
+    def test_raw_orphan_ledger_rows_are_healthy_and_external_paths_need_no_item(self, tmp_path: Path) -> None:
+        root = tmp_path / "root"
+        with StateStore.open(root, clock=lambda: T0) as store:
+            store.update_replaygain_files([ReplaygainRecord("External/loose.flac", 5, 55)], now=T0)
+            assert store.integrity_check() == []
+        path = db_path(root)
+        raw = raw_conn(path)
+        try:
+            raw.execute(
+                "INSERT INTO replaygain_files (library_id, relative_path, size_bytes, mtime_ns, status) "
+                "VALUES ('default', 'Raw/orphan.opus', 1, 2, 'ok')"
+            )
+        finally:
+            raw.close()
+        with StateStore.open(root, read_only=True, clock=lambda: T0) as ro:
+            assert [r.relative_path for r in ro.list_replaygain_files()] == ["External/loose.flac", "Raw/orphan.opus"]
+            assert ro.integrity_check() == []
 
 
 # ===========================================================================

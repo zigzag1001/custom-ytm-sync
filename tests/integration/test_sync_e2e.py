@@ -139,9 +139,27 @@ def test_full_fake_sync_pass_then_idempotent_second_pass(tmp_path: Path) -> None
     assert root_result.errors == []
     assert root_result.skipped_reason == ""
     assert root_result.maintenance.replaygain == "ok"
+    assert root_result.maintenance.replaygain_mode == "incremental"
+    assert root_result.maintenance.replaygain_total_files == 7
+    assert root_result.maintenance.replaygain_candidates == 7
+    assert root_result.maintenance.replaygain_new_files == 7
+    assert root_result.maintenance.replaygain_changed_files == 0
+    assert root_result.maintenance.replaygain_processed == 7
+    assert root_result.maintenance.replaygain_failed_files == 0
+    assert root_result.maintenance.replaygain_pruned == 0
+    assert root_result.maintenance.replaygain_error == ""
     assert root_result.maintenance.integrity == "ok"
     assert root_result.maintenance.reconciled is True
-    assert fx.rsgain.calls == [settings.roots[0]]
+    # No ledger existed: every audio file on disk (legacy archived + six new
+    # tracks) is a new incremental candidate, scanned in ONE explicit-file batch
+    # with -S (skip_existing=True).  No full-root rsgain easy sweep.
+    assert fx.rsgain.full_calls == []
+    assert len(fx.rsgain.file_calls) == 1
+    scan_call = fx.rsgain.file_calls[0]
+    assert scan_call.root == settings.roots[0]
+    assert scan_call.skip_existing is True
+    assert scan_call.relative_paths == tuple(sorted([rel_archived, *rels.values()]))
+    assert len(fx.rsgain.scanned_paths) == 7
     assert fx.notifier.calls and len(fx.notifier.calls) == 1
     assert fx.sleeps == []
 
@@ -247,6 +265,20 @@ def test_full_fake_sync_pass_then_idempotent_second_pass(tmp_path: Path) -> None
         assert bare is not None and bare.state is ItemState.LEGACY
         assert store.get_local_file("VBARE") is None
 
+        # ReplayGain ledger: one ok row per audio file on disk with post-scan
+        # fingerprints (FakeRsgain is non-mutating here, so they equal the stat
+        # facts after the pass).
+        ledger = {r.relative_path: r for r in store.list_replaygain_files()}
+        assert set(ledger) == {rel_archived, *rels.values()}
+        for rel in (rel_archived, *rels.values()):
+            stat = (root / rel).stat()
+            row = ledger[rel]
+            assert row.status == "ok"
+            assert row.size_bytes == stat.st_size
+            assert row.mtime_ns == stat.st_mtime_ns
+            assert row.last_error is None
+            assert row.scanned_at == clock.current
+
     # ---- session logs ---------------------------------------------------------
     names = [f"Artist A – {title}" for title in titles]
     expected_lines = [
@@ -330,6 +362,16 @@ def test_full_fake_sync_pass_then_idempotent_second_pass(tmp_path: Path) -> None
     assert record["counts"]["sources_ok"] == 1
     assert record["counts"]["sources_failed"] == 0
     assert record["maintenance"]["replaygain"] == "ok"
+    assert record["maintenance"]["replaygain_mode"] == "incremental"
+    assert record["maintenance"]["replaygain_total_files"] == 7
+    assert record["maintenance"]["replaygain_candidates"] == 7
+    assert record["maintenance"]["replaygain_new_files"] == 7
+    assert record["maintenance"]["replaygain_changed_files"] == 0
+    assert record["maintenance"]["replaygain_processed"] == 7
+    assert record["maintenance"]["replaygain_failed_files"] == 0
+    assert record["maintenance"]["replaygain_pruned"] == 0
+    assert record["maintenance"]["replaygain_error"] == ""
+    assert record["maintenance"]["replaygain_mode"] == "incremental"
     assert record["playlists"][0]["included"] == 7
     assert len(record["outcomes"]) == 10
     work_dir = root / ".ytm-sync" / "work"
@@ -346,7 +388,7 @@ def test_full_fake_sync_pass_then_idempotent_second_pass(tmp_path: Path) -> None
     current_after_first = (root / "current.log").read_bytes()
     downloads_before = len(yt.download_calls)
     inspect_before = len(yt.inspect_calls)
-    rsgain_before = len(fx.rsgain.calls)
+    rsgain_before = fx.rsgain.invocation_count
     notifier_before = len(fx.notifier.calls)
     encoder_before = len(fx.encoder.calls)
     tagger_before = len(fx.tagger.calls)
@@ -357,11 +399,24 @@ def test_full_fake_sync_pass_then_idempotent_second_pass(tmp_path: Path) -> None
     second_root = second.roots[0]
     assert second_root.errors == []
     assert second_root.maintenance.replaygain == "ok"
+    assert second_root.maintenance.replaygain_mode == "incremental"
+    assert second_root.maintenance.replaygain_total_files == 7
+    assert second_root.maintenance.replaygain_candidates == 0
+    assert second_root.maintenance.replaygain_new_files == 0
+    assert second_root.maintenance.replaygain_changed_files == 0
+    assert second_root.maintenance.replaygain_processed == 0
+    assert second_root.maintenance.replaygain_failed_files == 0
+    assert second_root.maintenance.replaygain_pruned == 0
+    assert "ReplayGain up to date: 7 file(s) tracked, 0 scanned" in "\n".join(
+        second_root.maintenance.notes
+    )
     assert second_root.maintenance.integrity == "ok"
     assert len(yt.download_calls) == downloads_before  # no download at all
     assert len(yt.inspect_calls) == inspect_before + 1
-    assert len(fx.rsgain.calls) == rsgain_before + 1
-    assert fx.rsgain.calls[-1] == settings.roots[0]
+    # Up to date: rsgain is not invoked at all on the second pass.
+    assert fx.rsgain.invocation_count == rsgain_before == 1
+    assert fx.rsgain.full_calls == []
+    assert len(fx.rsgain.file_calls) == 1
     assert len(fx.notifier.calls) == notifier_before  # no summary when nothing new
     assert len(fx.encoder.calls) == encoder_before
     assert len(fx.tagger.calls) == tagger_before
@@ -445,7 +500,7 @@ def test_deleted_local_file_is_repaired_to_frozen_path_and_playlist_restored(
     yt.download_calls.clear()
     yt.inspect_calls.clear()
     fx.notifier.calls.clear()
-    fx.rsgain.calls.clear()
+    fx.rsgain.reset()
     fx.encoder.calls.clear()
     fx.tagger.calls.clear()
     clock = seed.clock
@@ -464,6 +519,22 @@ def test_deleted_local_file_is_repaired_to_frozen_path_and_playlist_restored(
     assert outcomes["T2"].reason == "already_present"
     assert root_result.new_songs == ["Artist A – Song One Renamed"]
     assert root_result.maintenance.replaygain == "ok"
+    assert root_result.maintenance.replaygain_mode == "incremental"
+    assert root_result.maintenance.replaygain_total_files == 2
+    assert root_result.maintenance.replaygain_candidates == 1
+    assert root_result.maintenance.replaygain_new_files == 0
+    assert root_result.maintenance.replaygain_changed_files == 1
+    assert root_result.maintenance.replaygain_processed == 1
+    assert root_result.maintenance.replaygain_failed_files == 0
+    assert root_result.maintenance.replaygain_pruned == 0
+    assert ("ReplayGain incremental: scanned 1 file(s) (0 new, 1 changed); 1 already up to date"
+            in "\n".join(root_result.maintenance.notes))
+    # Only the repaired file's path had a changed fingerprint; it is force-
+    # rescanned without -S.  The untouched T2 is skipped and no full sweep runs.
+    assert fx.rsgain.full_calls == []
+    assert [(c.root, c.relative_paths, c.skip_existing) for c in fx.rsgain.file_calls] == [
+        (seed.settings.roots[0], (rel1,), False)
+    ]
     assert root_result.maintenance.integrity == "ok"
 
     # Repaired file sits at the original path with the new tags embedded.
@@ -488,6 +559,15 @@ def test_deleted_local_file_is_repaired_to_frozen_path_and_playlist_restored(
         assert local.size_bytes == (root / rel1).stat().st_size
         assert local.mtime_ns == (root / rel1).stat().st_mtime_ns
         assert store.get_item("T2").state is ItemState.READY
+        ledger = {r.relative_path: r for r in store.list_replaygain_files()}
+        assert set(ledger) == {rel1, rel2}
+        # The repaired T1 row was refreshed to the NEW file's post-scan facts.
+        assert ledger[rel1].status == "ok"
+        assert ledger[rel1].size_bytes == (root / rel1).stat().st_size
+        assert ledger[rel1].mtime_ns == (root / rel1).stat().st_mtime_ns
+        assert ledger[rel1].scanned_at == clock.current
+        assert ledger[rel2].status == "ok"
+        assert ledger[rel2].scanned_at == clock.current - timedelta(minutes=10)
 
     # Playlist restored: same two paths in snapshot order, T1's EXTINF re-read
     # from the repaired tags.
@@ -545,7 +625,18 @@ def test_permanent_download_failure_is_recorded_unavailable_without_retry(
     assert fx.notifier.calls == []
     assert fx.encoder.calls == []
     assert fx.tagger.calls == []
-    assert fx.rsgain.calls == [settings.roots[0]]
+    # No audio was saved: incremental maintenance has zero files/candidates and
+    # invokes rsgain not at all (status ok = up to date / nothing to scan).
+    assert fx.rsgain.invocation_count == 0
+    assert fx.rsgain.full_calls == [] and fx.rsgain.file_calls == []
+    assert root_result.maintenance.replaygain == "ok"
+    assert root_result.maintenance.replaygain_mode == "incremental"
+    assert root_result.maintenance.replaygain_total_files == 0
+    assert root_result.maintenance.replaygain_candidates == 0
+    assert root_result.maintenance.replaygain_processed == 0
+    assert "ReplayGain: no audio files found; nothing to scan" in "\n".join(
+        root_result.maintenance.notes
+    )
     assert root_result.new_songs == []
 
     outcome = root_result.outcomes[0]
@@ -636,8 +727,14 @@ def test_transient_failure_retries_with_backoff_then_waits_then_succeeds(
     assert fx.notifier.calls == []
     assert fx.encoder.calls == []
     assert fx.tagger.calls == []
-    assert fx.rsgain.calls == [settings.roots[0]]  # maintenance still runs
+    # Maintenance still runs, but with no audio on disk rsgain is not invoked.
+    assert fx.rsgain.invocation_count == 0
+    assert fx.rsgain.full_calls == [] and fx.rsgain.file_calls == []
     assert root_result.maintenance.replaygain == "ok"
+    assert root_result.maintenance.replaygain_mode == "incremental"
+    assert root_result.maintenance.replaygain_total_files == 0
+    assert root_result.maintenance.replaygain_candidates == 0
+    assert root_result.maintenance.replaygain_processed == 0
     assert root_result.maintenance.integrity == "ok"
     assert root_result.new_songs == []
 
@@ -700,6 +797,19 @@ def test_transient_failure_retries_with_backoff_then_waits_then_succeeds(
     assert outcome3.outcome is OutcomeKind.SAVED
     assert outcome3.relative_path == "Artist A/Album A/Artist A - Flaky Song.opus"
     assert (root / outcome3.relative_path).is_file()
+    # Only the newly saved track is scanned, as a new file with -S; A is absent.
+    assert root3.maintenance.replaygain == "ok"
+    assert root3.maintenance.replaygain_mode == "incremental"
+    assert root3.maintenance.replaygain_total_files == 1
+    assert root3.maintenance.replaygain_candidates == 1
+    assert root3.maintenance.replaygain_new_files == 1
+    assert root3.maintenance.replaygain_changed_files == 0
+    assert root3.maintenance.replaygain_processed == 1
+    assert root3.maintenance.replaygain_failed_files == 0
+    assert fx.rsgain.full_calls == []
+    assert [(c.relative_paths, c.skip_existing) for c in fx.rsgain.file_calls] == [
+        ((outcome3.relative_path,), True)
+    ]
     assert root3.new_songs == ["Artist A – Flaky Song"]
     assert len(fx.notifier.calls) == 1
     assert fx.notifier.calls[0]["title"] == "Downloaded 1 song"
@@ -721,6 +831,10 @@ def test_transient_failure_retries_with_backoff_then_waits_then_succeeds(
         assert local is not None
         assert local.relative_path == outcome3.relative_path
         assert local.published_at == clock.current
+        ledger = store.list_replaygain_files()
+        assert [(r.relative_path, r.status) for r in ledger] == [(outcome3.relative_path, "ok")]
+        assert ledger[0].size_bytes == (root / outcome3.relative_path).stat().st_size
+        assert ledger[0].mtime_ns == (root / outcome3.relative_path).stat().st_mtime_ns
 
 
 # ---------------------------------------------------------------------------
@@ -757,8 +871,14 @@ def test_local_tagging_failure_is_not_marked_ready_and_requires_requeue(
     assert fx.notifier.calls == []
     assert root_result.new_songs == []
     assert root_result.log_lines == []
-    assert fx.rsgain.calls == [settings.roots[0]]  # maintenance still runs
+    # Maintenance still runs, but no audio was saved: rsgain is not invoked.
+    assert fx.rsgain.invocation_count == 0
+    assert fx.rsgain.full_calls == [] and fx.rsgain.file_calls == []
     assert root_result.maintenance.replaygain == "ok"
+    assert root_result.maintenance.replaygain_mode == "incremental"
+    assert root_result.maintenance.replaygain_total_files == 0
+    assert root_result.maintenance.replaygain_candidates == 0
+    assert root_result.maintenance.replaygain_processed == 0
     assert root_result.maintenance.integrity == "ok"
 
     outcome = root_result.outcomes[0]
@@ -843,10 +963,21 @@ def test_local_tagging_failure_is_not_marked_ready_and_requires_requeue(
         assert store.get_item("V1").state is ItemState.READY
         local = store.get_local_file("V1")
         assert local is not None
-        assert local.relative_path == rel
-        assert local.size_bytes == (root / rel).stat().st_size
+    assert local.relative_path == rel
+    assert local.size_bytes == (root / rel).stat().st_size
     assert root3.playlists[0]["included_video_ids"] == ["V1"]
     assert root3.playlists[0]["status"] == "updated"
+    # Only the newly saved track is scanned as a new file with -S.
+    assert root3.maintenance.replaygain == "ok"
+    assert root3.maintenance.replaygain_mode == "incremental"
+    assert root3.maintenance.replaygain_total_files == 1
+    assert root3.maintenance.replaygain_candidates == 1
+    assert root3.maintenance.replaygain_new_files == 1
+    assert root3.maintenance.replaygain_changed_files == 0
+    assert root3.maintenance.replaygain_processed == 1
+    assert root3.maintenance.replaygain_failed_files == 0
+    assert fx.rsgain.full_calls == []
+    assert [(c.relative_paths, c.skip_existing) for c in fx.rsgain.file_calls] == [((rel,), True)]
 
 
 # ---------------------------------------------------------------------------
@@ -880,7 +1011,7 @@ def test_tombstoned_video_is_skipped_not_adopted_and_not_playlisted(tmp_path: Pa
     yt.download_calls.clear()
     yt.inspect_calls.clear()
     fx.notifier.calls.clear()
-    fx.rsgain.calls.clear()
+    fx.rsgain.reset()
     fx.encoder.calls.clear()
     fx.tagger.calls.clear()
     clock.advance(minutes=3)
@@ -895,8 +1026,20 @@ def test_tombstoned_video_is_skipped_not_adopted_and_not_playlisted(tmp_path: Pa
     assert fx.notifier.calls == []
     assert root_result.new_songs == []
     assert root_result.maintenance.replaygain == "ok"
+    assert root_result.maintenance.replaygain_mode == "incremental"
+    # T2's physical file is still on disk (left for pending deletion cleanup), so
+    # discovery sees all three audio files; the seed pass already recorded all
+    # three in the ledger with matching fingerprints -> up to date, no rsgain.
+    assert root_result.maintenance.replaygain_total_files == 3
+    assert root_result.maintenance.replaygain_candidates == 0
+    assert root_result.maintenance.replaygain_new_files == 0
+    assert root_result.maintenance.replaygain_changed_files == 0
+    assert root_result.maintenance.replaygain_processed == 0
+    assert root_result.maintenance.replaygain_failed_files == 0
+    assert root_result.maintenance.replaygain_pruned == 0
     assert root_result.maintenance.integrity == "ok"
-    assert fx.rsgain.calls == [seed.settings.roots[0]]
+    assert fx.rsgain.invocation_count == 0
+    assert fx.rsgain.full_calls == [] and fx.rsgain.file_calls == []
 
     outcomes = {o.video_id: o for o in root_result.outcomes}
     assert outcomes["T1"].outcome is OutcomeKind.SKIPPED
@@ -924,6 +1067,10 @@ def test_tombstoned_video_is_skipped_not_adopted_and_not_playlisted(tmp_path: Pa
         assert store.get_item("T1").state is ItemState.READY
         assert store.get_item("T3").state is ItemState.READY
         assert len(store.list_local_files()) == 2
+        # The ledger still covers the physically present (tombstoned) T2 file.
+        assert sorted(r.relative_path for r in store.list_replaygain_files()) == sorted(
+            seed.paths.values()
+        )
 
     # Playlist regenerated without the tombstoned member, order preserved.
     assert root_result.playlists[0]["status"] == "updated"
@@ -981,8 +1128,21 @@ def test_untracked_tagged_file_is_adopted_instead_of_redownloaded(tmp_path: Path
     assert fx.notifier.calls == []
     assert root_result.new_songs == []
     assert root_result.log_lines == []
-    assert fx.rsgain.calls == [settings.roots[0]]
+    # The adopted untracked file is new to the ledger: one explicit-file scan
+    # with -S; no full-root sweep and no other file.
+    assert fx.rsgain.full_calls == []
+    assert [(c.root, c.relative_paths, c.skip_existing) for c in fx.rsgain.file_calls] == [
+        (settings.roots[0], (adopted_rel,), True)
+    ]
     assert root_result.maintenance.replaygain == "ok"
+    assert root_result.maintenance.replaygain_mode == "incremental"
+    assert root_result.maintenance.replaygain_total_files == 1
+    assert root_result.maintenance.replaygain_candidates == 1
+    assert root_result.maintenance.replaygain_new_files == 1
+    assert root_result.maintenance.replaygain_changed_files == 0
+    assert root_result.maintenance.replaygain_processed == 1
+    assert root_result.maintenance.replaygain_failed_files == 0
+    assert root_result.maintenance.replaygain_pruned == 0
     assert root_result.maintenance.integrity == "ok"
 
     outcome = root_result.outcomes[0]
@@ -1007,6 +1167,11 @@ def test_untracked_tagged_file_is_adopted_instead_of_redownloaded(tmp_path: Path
         assert local.mtime_ns == fingerprint_before["mtime_ns"]
         assert local.artwork_embedded is False
         assert local.artwork_source == "none"
+        ledger = store.list_replaygain_files()
+        assert [(r.relative_path, r.status) for r in ledger] == [(adopted_rel, "ok")]
+        assert ledger[0].size_bytes == fingerprint_before["size"]
+        assert ledger[0].mtime_ns == fingerprint_before["mtime_ns"]
+        assert ledger[0].last_error is None
 
     assert len(root_result.playlists) == 1
     assert root_result.playlists[0]["filename"] == "Discovery Mix.m3u8"
@@ -1143,13 +1308,26 @@ def test_root_without_urls_skips_downloads_but_runs_replaygain_and_maintenance(
     assert root_result.playlists == []
     assert not (root / "playlists").exists()
 
-    # ReplayGain + integrity + reconciliation still ran.
+    # ReplayGain + integrity + reconciliation still ran: the adopted untracked
+    # file is new to the ledger and is scanned with -S; no full-root sweep.
     assert root_result.maintenance.replaygain == "ok"
+    assert root_result.maintenance.replaygain_mode == "incremental"
+    assert root_result.maintenance.replaygain_total_files == 1
+    assert root_result.maintenance.replaygain_candidates == 1
+    assert root_result.maintenance.replaygain_new_files == 1
+    assert root_result.maintenance.replaygain_changed_files == 0
+    assert root_result.maintenance.replaygain_processed == 1
+    assert root_result.maintenance.replaygain_failed_files == 0
+    assert root_result.maintenance.replaygain_pruned == 0
     assert root_result.maintenance.integrity == "ok"
     assert root_result.maintenance.reconciled is True
-    assert fx.rsgain.calls == [settings.roots[0]]
+    assert fx.rsgain.full_calls == []
+    assert [(c.root, c.relative_paths, c.skip_existing) for c in fx.rsgain.file_calls] == [
+        (settings.roots[0], (adopted_rel,), True)
+    ]
     notes = "\n".join(root_result.maintenance.notes)
     assert f"adopted untracked tagged file(s): VEXIST->{adopted_rel}" in notes
+    assert "ReplayGain incremental: scanned 1 file(s) (1 new, 0 changed); 0 already up to date" in notes
     assert (root / ".ytm-sync" / "runs" / "no-urls-run.json").is_file()
     assert (root / "current.log").read_bytes() == session_log(clock.current, [])
     assert not (root / "last.log").exists()
@@ -1163,6 +1341,10 @@ def test_root_without_urls_skips_downloads_but_runs_replaygain_and_maintenance(
         assert local is not None and local.relative_path == adopted_rel
         assert store.list_sources() == []
         assert store.legacy_imported is not None
+        ledger = store.list_replaygain_files()
+        assert [(r.relative_path, r.status) for r in ledger] == [(adopted_rel, "ok")]
+        assert ledger[0].size_bytes == fingerprint_before["size"]
+        assert ledger[0].mtime_ns == fingerprint_before["mtime_ns"]
 
 
 # ---------------------------------------------------------------------------
@@ -1203,6 +1385,11 @@ def test_missing_root_failure_does_not_stop_later_valid_root(tmp_path: Path) -> 
     assert valid.exit_code == EXIT_OK, valid.to_dict()
     assert valid.errors == []
     assert valid.maintenance.replaygain == "ok"
+    assert valid.maintenance.replaygain_mode == "incremental"
+    assert valid.maintenance.replaygain_total_files == 1
+    assert valid.maintenance.replaygain_candidates == 1
+    assert valid.maintenance.replaygain_new_files == 1
+    assert valid.maintenance.replaygain_processed == 1
     assert valid.maintenance.integrity == "ok"
     outcome = valid.outcomes[0]
     assert outcome.video_id == "V1"
@@ -1216,7 +1403,10 @@ def test_missing_root_failure_does_not_stop_later_valid_root(tmp_path: Path) -> 
     # External work happened only for the valid root.
     assert yt.inspect_calls == [url]
     assert [c["video_id"] for c in yt.download_calls] == ["V1"]
-    assert fx.rsgain.calls == [settings.roots[1]]
+    assert fx.rsgain.full_calls == []
+    assert [(c.root, c.relative_paths, c.skip_existing) for c in fx.rsgain.file_calls] == [
+        (settings.roots[1], (rel,), True)
+    ]
     assert len(fx.notifier.calls) == 1
     assert fx.notifier.calls[0]["title"] == "Downloaded 1 song"
 
@@ -1228,10 +1418,21 @@ def test_replaygain_failure_in_first_root_is_isolated_and_later_root_still_runs(
     root_b = tmp_path / "root-b"
     root_a.mkdir()
     root_b.mkdir()
+    # One external audio file per root so full mode actually runs rsgain.
+    write_fake_audio(
+        root_a / "external-a.opus", "EXTA", title="External A", artists=("External",), album="External"
+    )
+    write_fake_audio(
+        root_b / "external-b.opus", "EXTB", title="External B", artists=("External",), album="External"
+    )
+    fingerprint_b = file_fingerprint(root_b / "external-b.opus")
     yt = FakeYtMusic()
-    fx = Fakes(ytmusic=yt, rsgain=FakeRsgain(failures=[RuntimeError("rsgain exploded")]))
+    rsgain = FakeRsgain(failures=[RuntimeError("rsgain exploded")])
+    fx = Fakes(ytmusic=yt, rsgain=rsgain)
     clock = FakeClock()
-    settings = make_settings([root_a, root_b])
+    # Full-root mode: rsgain easy runs once per root and failure is isolated per
+    # root; the failed root's ledger is left unchanged for retry.
+    settings = make_settings([root_a, root_b], env_extra={"YTM_SYNC_REPLAYGAIN_MODE": "full"})
 
     result = run_sync(settings, adapters=fx.adapters(), clock=clock, run_id="rg-failure")
 
@@ -1239,20 +1440,50 @@ def test_replaygain_failure_in_first_root_is_isolated_and_later_root_still_runs(
     first, second = result.roots
     assert first.exit_code == EXIT_MAINTENANCE_FAILURE
     assert first.maintenance.replaygain == "failed"
+    assert first.maintenance.replaygain_mode == "full"
+    assert first.maintenance.replaygain_total_files == 1
+    assert first.maintenance.replaygain_candidates == 1
+    assert first.maintenance.replaygain_processed == 0
+    assert first.maintenance.replaygain_failed_files == 0
+    assert first.maintenance.replaygain_pruned == 0
     assert "rsgain exploded" in first.maintenance.replaygain_error
+    assert "full ReplayGain sweep failed; the ReplayGain ledger was left unchanged for retry" in "\n".join(
+        first.maintenance.notes
+    )
     assert first.errors == []
     assert first.maintenance.integrity == "ok"
     assert second.exit_code == EXIT_OK, second.to_dict()
     assert second.errors == []
     assert second.maintenance.replaygain == "ok"
+    assert second.maintenance.replaygain_mode == "full"
+    assert second.maintenance.replaygain_total_files == 1
+    assert second.maintenance.replaygain_candidates == 1
+    assert second.maintenance.replaygain_processed == 1
+    assert second.maintenance.replaygain_failed_files == 0
+    assert second.maintenance.replaygain_pruned == 0
+    assert second.maintenance.replaygain_error == ""
     assert second.maintenance.integrity == "ok"
-    assert fx.rsgain.calls == [settings.roots[0], settings.roots[1]]
+    # Full mode: one whole-root run per root, never explicit-file scans.
+    assert fx.rsgain.full_calls == [settings.roots[0], settings.roots[1]]
+    assert fx.rsgain.file_calls == []
     assert fx.notifier.calls == []
     # Both roots still got their state database, session log and run record.
     for root in (root_a, root_b):
         assert (root / ".ytm-sync" / "state.sqlite3").is_file()
         assert (root / "current.log").is_file()
         assert (root / ".ytm-sync" / "runs" / "rg-failure.json").is_file()
+    # The failed root's ledger was left unchanged (empty); the successful root's
+    # ledger was refreshed with post-run fingerprints.
+    with StateStore.open(root_a, read_only=True, clock=clock) as store:
+        assert store.integrity_check() == []
+        assert store.list_replaygain_files() == []
+    with StateStore.open(root_b, read_only=True, clock=clock) as store:
+        assert store.integrity_check() == []
+        rows = store.list_replaygain_files()
+        assert [(r.relative_path, r.status) for r in rows] == [("external-b.opus", "ok")]
+        assert rows[0].size_bytes == fingerprint_b["size"]
+        assert rows[0].mtime_ns == fingerprint_b["mtime_ns"]
+        assert rows[0].last_error is None
 
 
 # ---------------------------------------------------------------------------
@@ -1326,8 +1557,22 @@ def test_real_audio_pipeline_encodes_tags_embeds_artwork_and_playlists(tmp_path:
     assert len(fx.artwork_resolver.calls) == 1
     assert fx.artwork_resolver.calls[0]["mb_release_id"] == ""
     assert fx.musicbrainz.calls == []
-    assert fx.rsgain.calls == [settings.roots[0]]
+    # Real Opus file, first pass, no ledger: one explicit-file incremental scan
+    # with -S; no full-root sweep.  The fake rsgain is non-mutating, so the real
+    # Opus stream/tags stay intact for the real audio reader below.
+    assert fx.rsgain.full_calls == []
+    assert [(c.root, c.relative_paths, c.skip_existing) for c in fx.rsgain.file_calls] == [
+        (settings.roots[0], ("Real Artist/Real Album/Real Artist - Real Song.opus",), True)
+    ]
     assert root_result.maintenance.replaygain == "ok"
+    assert root_result.maintenance.replaygain_mode == "incremental"
+    assert root_result.maintenance.replaygain_total_files == 1
+    assert root_result.maintenance.replaygain_candidates == 1
+    assert root_result.maintenance.replaygain_new_files == 1
+    assert root_result.maintenance.replaygain_changed_files == 0
+    assert root_result.maintenance.replaygain_processed == 1
+    assert root_result.maintenance.replaygain_failed_files == 0
+    assert root_result.maintenance.replaygain_pruned == 0
     assert root_result.maintenance.integrity == "ok"
 
     rel = "Real Artist/Real Album/Real Artist - Real Song.opus"
@@ -1377,6 +1622,11 @@ def test_real_audio_pipeline_encodes_tags_embeds_artwork_and_playlists(tmp_path:
         assert local.artwork_embedded is True
         assert local.artwork_source == "youtube_thumbnail"
         assert local.published_at == clock.current
+        ledger = store.list_replaygain_files()
+        assert [(r.relative_path, r.status) for r in ledger] == [(rel, "ok")]
+        assert ledger[0].size_bytes == dest.stat().st_size
+        assert ledger[0].mtime_ns == dest.stat().st_mtime_ns
+        assert ledger[0].last_error is None
 
     # Playlist rendered from the real encoded/tagged file (tags read for EXTINF).
     playlist_text = (root / "playlists" / "Real Mix.m3u8").read_text(encoding="utf-8")
@@ -1406,11 +1656,24 @@ def test_real_audio_pipeline_encodes_tags_embeds_artwork_and_playlists(tmp_path:
     fingerprint = file_fingerprint(dest)
     encoder_calls = len(real_encoder_calls)
     tagger_calls = len(real_tagger_calls)
+    rsgain_invocations = fx.rsgain.invocation_count
     yt.download_calls.clear()
     fx.notifier.calls.clear()
     second = run_sync(settings, adapters=fx.adapters(), clock=clock, run_id="real-run-2")
     assert second.exit_code == EXIT_OK, second.to_dict()
     assert yt.download_calls == []
+    # Up to date: rsgain is not invoked again on the second pass.
+    assert fx.rsgain.invocation_count == rsgain_invocations == 1
+    assert fx.rsgain.full_calls == []
+    assert len(fx.rsgain.file_calls) == 1
+    assert second.roots[0].maintenance.replaygain == "ok"
+    assert second.roots[0].maintenance.replaygain_mode == "incremental"
+    assert second.roots[0].maintenance.replaygain_total_files == 1
+    assert second.roots[0].maintenance.replaygain_candidates == 0
+    assert second.roots[0].maintenance.replaygain_new_files == 0
+    assert second.roots[0].maintenance.replaygain_changed_files == 0
+    assert second.roots[0].maintenance.replaygain_processed == 0
+    assert second.roots[0].maintenance.replaygain_failed_files == 0
     assert len(real_encoder_calls) == encoder_calls
     assert len(real_tagger_calls) == tagger_calls
     assert fx.notifier.calls == []

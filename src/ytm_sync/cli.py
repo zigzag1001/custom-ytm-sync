@@ -81,6 +81,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_sync = sub.add_parser("sync", help="run a downloader / maintenance pass for every root")
     _add_common_options(p_sync)
+    p_sync.add_argument(
+        "--full-replaygain",
+        action="store_true",
+        default=False,
+        help="override the ReplayGain mode for this pass with a full-root rsgain easy sweep "
+        "(equivalent to YTM_SYNC_REPLAYGAIN_MODE=full)",
+    )
 
     p_control = sub.add_parser("control", help="run the Navidrome control job")
     _add_common_options(p_control)
@@ -145,6 +152,13 @@ def _settings_from_args(args: argparse.Namespace) -> Settings:
 
 def _cmd_sync(args: argparse.Namespace) -> int:
     settings = _settings_from_args(args)
+    if bool(getattr(args, "full_replaygain", False)):
+        from dataclasses import replace as _replace
+
+        settings = _replace(
+            settings,
+            tools=_replace(settings.tools, replaygain_mode="full"),
+        )
     from .adapters.fs import ReadOnlyAuditGuard
     from .services.reporting import render_root_summary
     from .services.sync import run_sync

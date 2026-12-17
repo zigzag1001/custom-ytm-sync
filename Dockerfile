@@ -1,6 +1,7 @@
 # ytm-sync — YouTube Music -> self-hosted library synchronizer (rewrite)
-# Build:  docker compose -f docker-compose.yml -f docker-compose.cron.yml build
-# Run:    see docker-compose.cron.yml / docker-compose.cron_2.yml
+# Build:  docker compose build ytm-sync
+# Run:    docker compose run --rm ytm-sync sync
+#         docker compose run --rm ytm-sync control
 # ---------------------------------------------------------------------------
 
 FROM python:3.12-slim
@@ -53,5 +54,10 @@ ENV PYTHONPATH=/app/src \
 VOLUME ["/music"]
 USER 1000:1000
 
-# Default command; compose overrides with `ytm-sync sync` / `ytm-sync control`.
-CMD ["ytm-sync", "sync"]
+# The console script is the entrypoint so a single Compose service can be run
+# with different subcommands:
+#   docker compose run --rm ytm-sync sync
+#   docker compose run --rm ytm-sync control
+#   docker compose run --rm ytm-sync sync --full-replaygain
+ENTRYPOINT ["ytm-sync"]
+CMD ["sync"]

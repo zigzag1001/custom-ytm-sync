@@ -83,6 +83,11 @@ class WorkStatus(StrEnum):
     DONE = "done"
 
 
+class ReplaygainStatus(StrEnum):
+    OK = "ok"
+    FAILED = "failed"
+
+
 @dataclass(frozen=True, slots=True)
 class LibraryItem:
     """Latest known state of one (library, video) identity."""
@@ -184,6 +189,23 @@ class PublishJournalEntry:
     run_id: str
     created_at: datetime | None = None
     library_id: str = DEFAULT_LIBRARY_ID
+
+
+@dataclass(frozen=True, slots=True)
+class ReplaygainRecord:
+    """Per-root ReplayGain ledger row (tracks files, including external ones).
+
+    ``size_bytes``/``mtime_ns`` are the file facts after the last ReplayGain
+    pass; a matching ``ok`` row means the file does not need scanning again.
+    """
+
+    relative_path: str
+    size_bytes: int
+    mtime_ns: int
+    status: str = ReplaygainStatus.OK.value
+    library_id: str = DEFAULT_LIBRARY_ID
+    scanned_at: datetime | None = None
+    last_error: str | None = None
 
 
 # ---------------------------------------------------------------------------

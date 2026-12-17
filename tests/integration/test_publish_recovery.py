@@ -128,9 +128,28 @@ def test_journal_matching_destination_embedded_id_is_finalized(tmp_path: Path) -
     assert len(fx.notifier.calls) == 1
     assert fx.notifier.calls[0]["title"] == "Downloaded 1 song"
     assert fx.notifier.calls[0]["body"] == "1. Artist A – Recovered Song"
-    assert fx.rsgain.calls == [settings.roots[0]]
+    # The recovered file is new to the ReplayGain ledger: one incremental scan
+    # with -S (skip_existing=True); no full-root sweep.
+    assert fx.rsgain.full_calls == []
+    assert [(c.root, c.relative_paths, c.skip_existing) for c in fx.rsgain.file_calls] == [
+        (settings.roots[0], (rel,), True)
+    ]
     assert root_result.maintenance.replaygain == "ok"
+    assert root_result.maintenance.replaygain_mode == "incremental"
+    assert root_result.maintenance.replaygain_total_files == 1
+    assert root_result.maintenance.replaygain_candidates == 1
+    assert root_result.maintenance.replaygain_new_files == 1
+    assert root_result.maintenance.replaygain_changed_files == 0
+    assert root_result.maintenance.replaygain_processed == 1
+    assert root_result.maintenance.replaygain_failed_files == 0
     assert root_result.maintenance.integrity == "ok"
+    with StateStore.open(root, read_only=True, clock=clock) as store:
+        ledger = store.list_replaygain_files()
+        assert [r.relative_path for r in ledger] == [rel]
+        assert ledger[0].status == "ok"
+        assert ledger[0].size_bytes == fingerprint_before["size"]
+        assert ledger[0].mtime_ns == fingerprint_before["mtime_ns"]
+        assert ledger[0].last_error is None
 
 
 # ---------------------------------------------------------------------------
@@ -386,8 +405,17 @@ def test_tombstoned_item_with_journal_is_never_resurrected_or_playlisted(
     assert (root / "playlists" / "Tomb Mix.m3u8").read_text(encoding="utf-8") == (
         "#EXTM3U\n#PLAYLIST:Tomb Mix\n"
     )
-    assert fx.rsgain.calls == [settings.roots[0]]
+    # The physical file is still on disk (left for pending deletion cleanup) and
+    # is therefore discovered and scanned as a new file; no full sweep.
+    assert fx.rsgain.full_calls == []
+    assert [(c.root, c.relative_paths, c.skip_existing) for c in fx.rsgain.file_calls] == [
+        (settings.roots[0], (rel,), True)
+    ]
     assert root_result.maintenance.replaygain == "ok"
+    assert root_result.maintenance.replaygain_mode == "incremental"
+    assert root_result.maintenance.replaygain_total_files == 1
+    assert root_result.maintenance.replaygain_candidates == 1
+    assert root_result.maintenance.replaygain_processed == 1
 
 
 # ---------------------------------------------------------------------------

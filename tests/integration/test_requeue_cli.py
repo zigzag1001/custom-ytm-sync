@@ -63,7 +63,7 @@ def test_cli_requeue_clears_tombstone_cancels_pending_cleanup_and_sync_readopts(
     yt.download_calls.clear()
     yt.attempts.clear()
     fx.notifier.calls.clear()
-    fx.rsgain.calls.clear()
+    fx.rsgain.reset()
 
     subsonic = FakeSubsonic(
         {
