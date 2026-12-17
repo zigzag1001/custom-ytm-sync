@@ -1843,7 +1843,11 @@ def run_sync(
             and root.is_dir()
         ):
             try:
-                cold_path = mirror_cold_state(root, settings.state_dir)
+                cold_path = mirror_cold_state(
+                    root,
+                    settings.state_dir,
+                    library_timeout=settings.tools.cold_mirror_timeout_seconds,
+                )
                 if cold_path is not None:
                     try:
                         cold_size = cold_path.stat().st_size

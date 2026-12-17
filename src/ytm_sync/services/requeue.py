@@ -248,7 +248,11 @@ def run_requeue(
             if not root.exists() or not root.is_dir():
                 continue
             try:
-                cold_path = mirror_cold_state(root, settings.state_dir)
+                cold_path = mirror_cold_state(
+                    root,
+                    settings.state_dir,
+                    library_timeout=settings.tools.cold_mirror_timeout_seconds,
+                )
                 if cold_path is not None:
                     logger.info("Root %s: cold state copy updated -> %s", root, cold_path)
             except Exception as exc:

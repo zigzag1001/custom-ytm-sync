@@ -179,9 +179,23 @@ Why this split: SQLite WAL needs reliable shared-memory/locking, which
 SMB/NFS/mergerfs/FUSE-backed music storage may not provide (the cause of the
 first live run's `database is locked`). The active DB therefore stays on local
 host storage, while the durable cold copy is just an ordinary file inside the
-library. Writing the cold copy uses SQLite's online backup API to a temporary
-file in `<root>/.ytm-sync/`, `fsync`, and an atomic rename — SQLite never runs
-directly on the cold file in normal operation.
+library. Writing the cold copy never lets SQLite touch the library filesystem:
+
+1. SQLite's online backup API builds a snapshot **locally** in the active-state
+   directory (`<state_dir>/<root-key>/.state.sqlite3.mirror.<pid>.<token>.local.tmp`);
+   `PRAGMA quick_check` validates it there.
+2. The finished snapshot is copied as **plain bytes** to a temp file in
+   `<root>/.ytm-sync/` (no SQLite database/journal/locks on the library
+   filesystem), flushed and `fsync`ed.
+3. The library temp file is atomically renamed over `<root>/.ytm-sync/state.sqlite3`
+   and stale cold `-wal`/`-shm`/`-journal` sidecars are removed. No directory
+   `fsync` is attempted on the library filesystem (a common stall point on
+   network/FUSE mounts); the cold copy is regenerable and the active DB stays
+   authoritative.
+
+The local snapshot contains commits still in the active WAL, so no checkpoint
+is needed. Local and library temp files are removed after success or ordinary
+failure.
 
 **Lifecycle**
 
@@ -195,10 +209,28 @@ directly on the cold file in normal operation.
   - `requeue`: after processing all roots.
   The online backup includes data still in the active WAL, so the cold copy is
   complete even if the active connection has not been closed/checkpointed.
-- **Mirror failure** (e.g. library read-only or full): the active DB is
-  untouched; the command reports `cold state backup failed: ...` and exits
-  nonzero for that root/command. The next successful mutating command retries
-  the mirror. The cold copy may then be one command behind until it succeeds.
+- **Mirror progress, timeout, and failure:** each blocking mirror stage emits a
+  timestamped `INFO` line before it starts (`Cold mirror for ...: taking local
+  snapshot ...`, `copy written ... fsyncing library temp ...`, `library temp
+  synced; replacing cold copy atomically ...`), and a final `cold copy
+  replaced ...` line is logged after the atomic rename succeeds; `-v` adds
+  temp paths, local SQLite steps and periodic copy-progress lines.
+  The mirror runs under a hard budget (`YTM_SYNC_COLD_MIRROR_TIMEOUT_SECONDS`,
+  default **60s**). If the library filesystem stalls on a plain write, `fsync`
+  or rename, the worker is abandoned at the timeout: the command logs
+  `ERROR ... cold state mirror failed: cold state copy ... timed out after 60s
+  while <step>`, adds the root error `cold state backup failed: ...`, exits
+  nonzero for that root/command, and moves on to the next root instead of
+  hanging. The active DB is intact and authoritative; the previous cold copy
+  is unchanged unless the atomic rename had already completed. A stale
+  `.state.sqlite3.mirror.<pid>.<token>.tmp` in `<root>/.ytm-sync/` or
+  `.local.tmp` in the active key directory is harmless and can be deleted once
+  no job is running. Raise the timeout if large libraries are merely slow;
+  investigate the library mount/FS if it times out.
+  For ordinary mirror errors (library read-only/full, permission, etc.) the
+  same `cold state backup failed` error/nonzero exit applies; the next
+  successful mutating command retries the mirror, so the cold copy may be one
+  command behind until then.
 - **Active DB missing/empty** (fresh host, lost `./state`, moved library,
   changed container root path): the next **writable** open bootstraps the
   active DB from the cold copy, creating `<state_dir>/<root-key>/state.sqlite3`
@@ -277,6 +309,74 @@ The first live attempt failed before any state existed; its partial
 files are ignored; if a non-empty invalid/old file makes the new run complain,
 remove `<root>/.ytm-sync/state.sqlite3*` after confirming no process is
 running.
+
+**If a run appears stuck right after `Root <root>: finished exit=...`**
+
+The next step is mirroring the active DB into the in-library cold copy, and
+the next expected line is `Cold mirror for <root>: taking local snapshot ...`
+followed by the stage lines documented above. If you are running a build
+without those mirror lines, the old implementation built the SQLite backup
+directly in `<root>/.ytm-sync/`, so a stall there was silent even with `-v`.
+
+Diagnose from another terminal on the host (the job's container is still
+running; do not start a second job):
+
+```bash
+# 1. Confirm which job/container is still running and for how long.
+docker ps --format 'table {{.ID}}\t{{.Names}}\t{{.Status}}\t{{.Image}}'
+ps -eo pid,ppid,stat,wchan:32,etime,cmd | grep -E 'ytm-sync|docker compose' | grep -v grep
+
+# 2. Look for mirror temp files and their size/mtime in BOTH places.
+ls -lah --time-style=full-iso /mnt/omv/storage/music/audio/org/.ytm-sync/
+ls -lah --time-style=full-iso /home/debian/mele_config/containers/custom-ytm-sync/state/d47414a78375815e/
+
+# 3. See exactly where the worker is blocked (if strace is installed).
+sudo strace -f -p <python-pid> -tt -T -o /tmp/ytm-mirror.strace
+# wait ~10s, then tail /tmp/ytm-mirror.strace; look at the last repeated syscall.
+
+# 4. Test a plain write + fsync on the library mount (inside the same bind).
+#    Use a timeout; remove the probe file afterwards.
+timeout 15 sudo dd if=/dev/zero of=/mnt/omv/storage/music/audio/org/.ytm-sync/.diag.tmp \
+  bs=1M count=4 conv=fsync status=progress; rm -f /mnt/omv/storage/music/audio/org/.ytm-sync/.diag.tmp
+
+# 5. Check the mount and kernel for storage/FUSE errors.
+mount | grep -E 'omv|music|mergerfs|fuse|cifs|nfs'
+df -h /mnt/omv/storage/music/audio/org /home/debian/mele_config/containers/custom-ytm-sync/state
+df -i /mnt/omv/storage/music/audio/org
+sudo dmesg -T | tail -40
+```
+
+How to read it:
+
+- **Old build (no `Cold mirror ...` lines):** a
+  `.state.sqlite3.<pid>.<token>.tmp` in `<root>/.ytm-sync/` is the SQLite
+  backup destination on the library filesystem. Growing slowly/stuck means
+  library writes or SQLite locking/fsync on that mount are the problem; if
+  `strace` shows `fsync`/`fdatasync` on that temp file, the library filesystem
+  is not completing the flush. This is why current builds stage SQLite
+  locally and copy plain bytes.
+- **Current build:** the last `Cold mirror ...` line tells you the stage:
+  `taking local snapshot` = SQLite backup/quick_check on host storage (check
+  active DB locks/host disk); `copying to library temp` = plain `write` on the
+  library; `copy written ... fsyncing library temp` = waiting in `fsync` on
+  the library; `replacing cold copy atomically` = waiting in `rename` on the
+  library. A `.state.sqlite3.mirror.<pid>.<token>.tmp` in `<root>/.ytm-sync/`
+  is the library temp (local temp is
+  `.state.sqlite3.mirror.<pid>.<token>.local.tmp` in the active key dir).
+- If `ps` shows `D` state or last syscalls are `fsync`/`pwrite`/`rename` on
+  the library mount while `dd ... conv=fsync` also stalls, the storage mount
+  is the blocker; check OMV/SMB/NFS/mergerfs health, load and free space. If
+  the host write test succeeds quickly but ytm-sync still stalls, capture the
+  strace tail and stop/restart the container.
+- **Stopping a stuck run is safe for state:** `docker stop <container>` (or
+  Ctrl-C for a bare-metal run). The active DB is authoritative and intact;
+  the old cold copy remains unless the atomic rename already completed. After
+  no ytm-sync process is running, delete stale
+  `<root>/.ytm-sync/.state.sqlite3*.tmp` and active-key
+  `.state.sqlite3*.local.tmp` files. Rerun `sync`; it will retry the mirror
+  (and with the new code, a stall is cut off at
+  `YTM_SYNC_COLD_MIRROR_TIMEOUT_SECONDS`, default 60s, reported as a root
+  failure instead of hanging).
 
 ### Backup, restore, and moving the library
 
@@ -434,6 +534,11 @@ single-line, timestamped and level-tagged:
 2026-12-17 02:25:58 INFO    ReplayGain incremental complete for /music: scanned 2 file(s) (2 new, 0 changed); 0 already up to date
 2026-12-17 02:25:58 INFO    Sending ntfy notification: Downloaded 2 songs
 2026-12-17 02:25:58 INFO    Root /music: finished exit=0 (3.42s)
+2026-12-17 02:25:58 INFO    Cold mirror for /music: taking local snapshot of active DB ... for cold copy /music/.ytm-sync/state.sqlite3 ...
+2026-12-17 02:25:58 INFO    Cold mirror for /music: local snapshot ready (N bytes, quick_check ok); copying to library temp ...
+2026-12-17 02:25:58 INFO    Cold mirror for /music: copy written (N bytes); fsyncing library temp ...
+2026-12-17 02:25:58 INFO    Cold mirror for /music: library temp synced; replacing cold copy atomically ...
+2026-12-17 02:25:58 INFO    Cold mirror for /music: cold copy replaced (N bytes)
 2026-12-17 02:25:58 INFO    Root /music: cold state copy updated -> /music/.ytm-sync/state.sqlite3
 2026-12-17 02:25:58 INFO    Sync run 20261217T072555Z-5b1045ff finished: exit=0 (root exits: 0)
 ```
@@ -442,8 +547,8 @@ single-line, timestamped and level-tagged:
 
 | Setting | Console output |
 | --- | --- |
-| default (`info`) | Timestamped operational milestones plus warnings/errors and all final summaries. **Sync:** run start, root start/state load, cold-copy read fallback (`State read-only: active DB missing ... reading cold copy ...`), bootstrap from cold, legacy import, reconcile counts, source inspection, plan and each planned download, download/encode/tag/publish/save stages, playlists, ReplayGain plan/batches/completion, integrity, notifications, cold mirror, root/run finish. **Control:** job start/mode, playlist header fetch, total/del/spoticheck counts, snapshot entry counts, deletion candidate mapping, per-root deletion processing and pending-cleanup counts, each deletion step (entry removed by identity, tombstoned, quarantined), regenerated playlists, sync trigger check, queued roots, spoticheck clear results, cold mirror, job finish counters. **Requeue:** job ids/roots, state path, each requeued/refused/not-found/failed outcome, cold mirror. |
-| `-v` / `--verbose` (`debug`) | Everything above plus debug details: job-lock paths, source membership IDs, full ReplayGain candidate and batch file lists, single-file retries, Opus sizes, artwork/Cover Art Archive lookups, MusicBrainz matching/skipping, tag-validation pass, Navidrome request endpoints and parameter names (never credentials), rsgain command lines, ntfy HTTP accept status, run-record path, state-integrity pass. |
+| default (`info`) | Timestamped operational milestones plus warnings/errors and all final summaries. **Sync:** run start, root start/state load, cold-copy read fallback (`State read-only: active DB missing ... reading cold copy ...`), bootstrap from cold, legacy import, reconcile counts, source inspection, plan and each planned download, download/encode/tag/publish/save stages, playlists, ReplayGain plan/batches/completion, integrity, notifications, cold mirror stages (`taking local snapshot`, `local snapshot ready ... copying`, `copy written ... fsyncing`, `library temp synced; replacing`, `cold copy replaced`), root/run finish. **Control:** job start/mode, playlist header fetch, total/del/spoticheck counts, snapshot entry counts, deletion candidate mapping, per-root deletion processing and pending-cleanup counts, each deletion step (entry removed by identity, tombstoned, quarantined), regenerated playlists, sync trigger check, queued roots, spoticheck clear results, cold mirror stages, job finish counters. **Requeue:** job ids/roots, state path, each requeued/refused/not-found/failed outcome, cold mirror stages. |
+| `-v` / `--verbose` (`debug`) | Everything above plus debug details: cold-mirror local/library temp paths, local SQLite backup steps and periodic copy-progress bytes, job-lock paths, source membership IDs, full ReplayGain candidate and batch file lists, single-file retries, Opus sizes, artwork/Cover Art Archive lookups, MusicBrainz matching/skipping, tag-validation pass, Navidrome request endpoints and parameter names (never credentials), rsgain command lines, ntfy HTTP accept status, run-record path, state-integrity pass. |
 | `-q` / `--quiet` (`warning`) | Only warnings/errors and the final per-root summaries + `Done. exit=...`; progress and info lines are suppressed. |
 | env `YTM_SYNC_LOG_LEVEL=off` | No console log lines (final summaries still print). `error` limits logs to errors. |
 
@@ -451,8 +556,19 @@ single-line, timestamped and level-tagged:
 `YTM_SYNC_LOG_LEVEL` for that run and cannot be combined. Set
 `YTM_SYNC_LOG_LEVEL` in the environment or `.env` (values `debug`, `info`
 default, `warning`/`quiet`, `error`, `off`) for cron/Docker. With Compose, add
-`YTM_SYNC_LOG_LEVEL=debug` (or `warning`) to `.env`; `forcron.sh` passes the
-job command as before. An unrecognised `YTM_SYNC_LOG_LEVEL` value or combining
+`YTM_SYNC_LOG_LEVEL=debug` (or `warning`) to `.env`. `forcron.sh` forwards
+arguments after the job name to ytm-sync unchanged, so flags work for cron
+too (the job name must come first):
+
+```bash
+./forcron.sh sync -v                 # verbose/debug sync
+./forcron.sh sync --verbose
+./forcron.sh control --quiet         # warnings/errors + summaries only
+./forcron.sh sync --read-only        # dry-run plan
+./forcron.sh sync --root /music      # override OUTPUT_DIRS
+```
+
+An unrecognised `YTM_SYNC_LOG_LEVEL` value or combining
 `--verbose` with `--quiet` is a configuration error (exit 12, message on
 stderr); a bad env value is still reported even when a valid flag overrides
 the level. For a one-off verbose Docker run:
@@ -978,6 +1094,32 @@ Navidrome (guest, GET-only):
   `--quiet` (even with `YTM_SYNC_LOG_LEVEL=debug`) printed only the summary and
   `Done. exit=0`; `inventory --json` produced pure parseable JSON on stdout
   with the two audit INFO lines on stderr, and `--quiet` left stderr empty.
+- post-root mirror stall fix/timeout and `forcron.sh` argument forwarding:
+  unit tests record SQLite connections during a mirror and assert only the
+  local active DB (read-only) and the local snapshot temp are opened — never a
+  file under the library root — and block the final `os.replace` to prove the
+  timeout raises at the `atomically replacing cold copy` stage with the active
+  DB intact, then release the worker and check temp cleanup/eventual cold
+  consistency. Integration tests run the real CLI with two roots and a 1s
+  mirror budget (`YTM_SYNC_COLD_MIRROR_TIMEOUT_SECONDS=1`), block only root A's
+  cold rename, and verify root A exits as a mirror error
+  (`cold state backup failed: ... timed out after 1s while atomically
+  replacing cold copy`), the old cold A is unchanged while blocked, root B
+  still processes/mirrors successfully, the run returns in about the timeout
+  (no hang), and after release the worker cleans both temps without a late
+  success log and cold A becomes consistent. Sync/control/requeue wiring of
+  the configured timeout is asserted with a recording wrapper. `forcron.sh`
+  forwarding is verified statically and at runtime with a temp script and fake
+  `sudo`: `sync -v` reaches Docker as `... ytm-sync sync -v`, option ordering
+  is preserved, default/no-arg still runs `sync`, and an invalid first argument
+  (`-v sync`) is usage exit 2 without invoking sudo. The rebuilt Docker image
+  with a temporary library logged the five `Cold mirror for /verify/lib: ...`
+  stage lines in order, then the cold-updated line, with no temp/sidecar
+  leftovers in either the library `.ytm-sync/` or active state directory.
+  The actual OMV/SMB/mergerfs stall from the live host was not reproducible in
+  this environment; the timeout/cancellation path was exercised by blocking
+  the rename, and the new stage logs are intended to identify the exact
+  stuck syscall/stage using the procedure above.
 
 Not verified live here: a real Navidrome `del`/`spoticheck` mutation
 (deliberately not exercised against the host's production playlists;

@@ -225,6 +225,9 @@ class ToolSettings:
     # listings but still stat every audio file), full (walk everything).
     replaygain_discovery: str = "fast"
     replaygain_audit_hours: float = 24.0
+    # Hard wall-clock budget for mirroring the active DB into the in-library
+    # cold copy (local SQLite snapshot + copy/fsync/rename on the library FS).
+    cold_mirror_timeout_seconds: float = 60.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -556,6 +559,13 @@ def parse_settings(
         minimum=0.0,
         maximum=87600.0,
     )
+    cold_mirror_timeout_seconds = _parse_float(
+        "YTM_SYNC_COLD_MIRROR_TIMEOUT_SECONDS",
+        source.get("YTM_SYNC_COLD_MIRROR_TIMEOUT_SECONDS"),
+        default=60.0,
+        minimum=1.0,
+        maximum=3600.0,
+    )
     tools = ToolSettings(
         ffmpeg=_optional_text(source.get("YTM_SYNC_FFMPEG")) or "ffmpeg",
         ffmpeg_timeout=_parse_float(
@@ -573,6 +583,7 @@ def parse_settings(
         replaygain_batch_size=replaygain_batch_size,
         replaygain_discovery=replaygain_discovery,
         replaygain_audit_hours=replaygain_audit_hours,
+        cold_mirror_timeout_seconds=cold_mirror_timeout_seconds,
     )
 
     # Redaction is a defensive net for logs/error strings, not a substitute

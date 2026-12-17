@@ -8,10 +8,15 @@ library automatically carries its state.
 
 Rules:
 
-* Only the active DB is ever used as a live SQLite database.
-* The cold copy is a single, self-contained SQLite file written via SQLite's
-  online backup API to a temporary file in ``<root>/.ytm-sync/`` and atomically
-  renamed.  No ``-wal``/``-shm`` sidecars are left in the library.
+* SQLite only ever runs on local active-state storage.  The cold copy is a
+  single, self-contained SQLite file built from a local online-backup snapshot
+  (quick-checked locally), then copied as plain bytes to a temp file in
+  ``<root>/.ytm-sync/``, fsynced and atomically renamed.  No SQLite database,
+  journal, lock or directory fsync is created on the library filesystem; no
+  ``-wal``/``-shm``/``-journal`` sidecars are left in the library.
+* The library-side mirror runs under a hard timeout so a stalled SMB/NFS/FUSE
+  mount is reported as a failed mirror (active DB intact, nonzero exit)
+  instead of hanging the run.  Stage logs identify where it stopped.
 * After each mutating operation the services call :func:`mirror_cold_state`.
 * On a writable open, if the active DB is missing/empty but the cold copy
   exists, the active DB is bootstrapped from the cold copy.  Read-only opens
@@ -24,14 +29,24 @@ Rules:
 
 from __future__ import annotations
 
+import logging
 import os
 import secrets
 import sqlite3
 import stat
+import threading
+import time
 from pathlib import Path
 
 from .errors import StateError
 from .state_paths import state_db_path
+
+logger = logging.getLogger("ytm_sync.state")
+
+#: Default wall-clock budget for mirroring into the library.  A stuck SMB/NFS/
+#: FUSE write, fsync or rename must not lock up the entire run indefinitely.
+DEFAULT_LIBRARY_MIRROR_TIMEOUT_SECONDS = 60.0
+_MIRROR_CHUNK_BYTES = 1024 * 1024
 
 __all__ = [
     "bootstrap_active_from_cold",
@@ -163,8 +178,25 @@ def mirror_cold_state(
     state_dir: str | os.PathLike[str] | None = None,
     *,
     timeout: float = 5.0,
+    library_timeout: float | None = None,
 ) -> Path | None:
     """Write a consistent cold copy of the active DB into the library.
+
+    The SQLite online backup is taken into a temporary file on the *local*
+    active-state filesystem (where SQLite locking/fsync is reliable).  The
+    finished standalone snapshot is then copied as plain bytes to a temporary
+    file inside ``<root>/.ytm-sync/``, fsynced, and atomically renamed over the
+    cold copy.  SQLite never opens or writes a database on the library
+    filesystem, which may be SMB/NFS/mergerfs/FUSE.
+
+    The mirror work runs in a daemon worker bounded by ``library_timeout``
+    (default 60s).  If the library filesystem stalls, a :class:`StateError` is
+    raised with the last step reached; the active DB is untouched and the run
+    can continue/report instead of hanging forever.  A slow-but-healthy mirror
+    can get a larger budget via ``YTM_SYNC_COLD_MIRROR_TIMEOUT_SECONDS``.  No
+    directory fsync is attempted on the library filesystem (a known stall
+    point on network/FUSE mounts); the cold copy is regenerable and the active
+    DB stays authoritative.
 
     Returns the cold path when written, or ``None`` when relocation is not in
     use / there is no active DB yet.  Raises :class:`StateError` on failure;
@@ -178,20 +210,77 @@ def mirror_cold_state(
     if active == cold or not _is_nonempty_regular(active):
         return None
     try:
-        cold.parent.mkdir(parents=True, exist_ok=True)
-    except OSError as exc:
-        raise StateError(f"cannot create cold state directory {cold.parent}: {exc}") from exc
+        active_bytes = active.stat().st_size
+    except OSError:
+        active_bytes = 0
+    limit = (
+        DEFAULT_LIBRARY_MIRROR_TIMEOUT_SECONDS
+        if library_timeout is None
+        else float(library_timeout)
+    )
+    if limit <= 0:
+        limit = DEFAULT_LIBRARY_MIRROR_TIMEOUT_SECONDS
+    token = f"{os.getpid()}.{secrets.token_hex(6)}"
+    local_temp = active.parent / f".{active.name}.mirror.{token}.local.tmp"
+    library_temp = cold.parent / f".{cold.name}.mirror.{token}.tmp"
+    cancel_event = threading.Event()
+    state: dict[str, object] = {
+        "step": "starting mirror worker",
+        "error": None,
+        "result": None,
+    }
 
-    temp = cold.parent / f".{cold.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
-    source: sqlite3.Connection | None = None
-    dest: sqlite3.Connection | None = None
-    try:
+    def set_step(step: str) -> None:
+        state["step"] = step
+
+    logger.info(
+        "Cold mirror for %s: taking local snapshot of active DB %s (%d bytes) for cold copy %s ...",
+        root,
+        active,
+        active_bytes,
+        cold,
+    )
+    logger.debug(
+        "Cold mirror for %s: local temp=%s library temp=%s timeout=%gs",
+        root,
+        local_temp,
+        library_temp,
+        limit,
+    )
+
+    def worker() -> None:
+        source: sqlite3.Connection | None = None
+        dest: sqlite3.Connection | None = None
         try:
+            set_step("creating library control directory")
+            logger.debug("Cold mirror for %s: ensuring %s exists", root, cold.parent)
+            if cancel_event.is_set():
+                return
+            try:
+                cold.parent.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                raise StateError(
+                    f"cannot create cold state directory {cold.parent}: {exc}"
+                ) from exc
+            if cancel_event.is_set():
+                return
+
+            set_step("opening active DB read-only")
+            logger.debug("Cold mirror for %s: opening active DB read-only", root)
             uri = active.resolve().as_uri() + "?mode=ro"
             source = sqlite3.connect(uri, uri=True, timeout=timeout, isolation_level=None)
             source.execute(f"PRAGMA busy_timeout={int(timeout * 1000)}")
-            dest = sqlite3.connect(str(temp), timeout=timeout)
+            if cancel_event.is_set():
+                return
+
+            set_step("building local SQLite snapshot")
+            logger.debug("Cold mirror for %s: building local snapshot %s", root, local_temp)
+            _unlink_quiet(local_temp)
+            dest = sqlite3.connect(str(local_temp), timeout=timeout)
             source.backup(dest)
+            if cancel_event.is_set():
+                return
+            set_step("running quick_check on local snapshot")
             check = dest.execute("PRAGMA quick_check").fetchone()
             if check is None or str(check[0]).lower() != "ok":
                 raise StateError(f"cold snapshot quick_check failed: {check!r}")
@@ -199,6 +288,81 @@ def mirror_cold_state(
             dest = None
             source.close()
             source = None
+            if cancel_event.is_set():
+                return
+            try:
+                snapshot_size = local_temp.stat().st_size
+            except OSError as exc:
+                raise StateError(
+                    f"local cold snapshot is missing or unreadable: {local_temp}: {exc}"
+                ) from exc
+            logger.debug(
+                "Cold mirror for %s: local snapshot complete (%d bytes, quick_check ok)",
+                root,
+                snapshot_size,
+            )
+
+            set_step("copying snapshot bytes to library temp")
+            logger.info(
+                "Cold mirror for %s: local snapshot ready (%d bytes, quick_check ok); copying to library temp ...",
+                root,
+                snapshot_size,
+            )
+            if cancel_event.is_set():
+                return
+            copied = 0
+            last_progress = time.monotonic()
+            with open(local_temp, "rb") as src_handle, open(library_temp, "wb") as dst_handle:
+                while True:
+                    if cancel_event.is_set():
+                        return
+                    chunk = src_handle.read(_MIRROR_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    dst_handle.write(chunk)
+                    copied += len(chunk)
+                    now = time.monotonic()
+                    if now - last_progress >= 1.0:
+                        logger.debug(
+                            "Cold mirror for %s: copied %d/%d bytes to library temp",
+                            root,
+                            copied,
+                            snapshot_size,
+                        )
+                        last_progress = now
+                dst_handle.flush()
+                if copied != snapshot_size:
+                    raise StateError(
+                        f"short copy to library temp: copied {copied} of {snapshot_size} bytes"
+                    )
+                if cancel_event.is_set():
+                    return
+                set_step("fsyncing library temp")
+                logger.info(
+                    "Cold mirror for %s: copy written (%d bytes); fsyncing library temp ...",
+                    root,
+                    copied,
+                )
+                os.fsync(dst_handle.fileno())
+            if cancel_event.is_set():
+                return
+
+            set_step("atomically replacing cold copy")
+            logger.info(
+                "Cold mirror for %s: library temp synced; replacing cold copy atomically ...",
+                root,
+            )
+            os.replace(library_temp, cold)
+            if cancel_event.is_set():
+                return
+            set_step("cleaning stale cold sidecars")
+            state["result"] = cold
+            for suffix in ("-wal", "-shm", "-journal"):
+                _unlink_quiet(Path(str(cold) + suffix))
+            logger.info("Cold mirror for %s: cold copy replaced (%d bytes)", root, copied)
+        except BaseException as exc:  # noqa: BLE001 - reported to the caller thread
+            state["error"] = exc
+            logger.debug("Cold mirror for %s: worker stopped: %r", root, exc)
         finally:
             if dest is not None:
                 try:
@@ -210,38 +374,32 @@ def mirror_cold_state(
                     source.close()
                 except sqlite3.Error:
                     pass
-        # Make the snapshot durable before atomically replacing the old cold copy.
-        with open(temp, "r+b") as handle:
-            os.fsync(handle.fileno())
-        os.replace(temp, cold)
-        # The cold copy is a standalone rollback-journal database; any stale
-        # sidecars next to it from older layouts or interrupted copies must not
-        # be mistaken for part of it.
-        for suffix in ("-wal", "-shm", "-journal"):
-            _unlink_quiet(Path(str(cold) + suffix))
-        try:
-            dir_fd = os.open(str(cold.parent), os.O_RDONLY)
-        except OSError:
-            dir_fd = None
-        if dir_fd is not None:
-            try:
-                os.fsync(dir_fd)
-            except OSError:
-                pass
-            finally:
-                try:
-                    os.close(dir_fd)
-                except OSError:
-                    pass
-    except StateError:
-        _unlink_quiet(temp)
-        raise
-    except (OSError, sqlite3.Error) as exc:
-        _unlink_quiet(temp)
+            _unlink_quiet(local_temp)
+            _unlink_quiet(library_temp)
+
+    thread = threading.Thread(target=worker, name="ytm-cold-mirror", daemon=True)
+    thread.start()
+    thread.join(limit)
+    if thread.is_alive():
+        cancel_event.set()
+        step = state["step"]
         raise StateError(
-            f"could not write cold state copy {cold} from active state {active}: {exc}"
-        ) from exc
-    except BaseException:
-        _unlink_quiet(temp)
-        raise
-    return cold
+            f"cold state copy {cold} timed out after {limit:g}s while {step}; "
+            f"active DB {active} is intact and no longer held by this mirror. "
+            "If the atomic rename had not completed, the previous cold copy is unchanged. "
+            f"The mirror worker was abandoned; a stale temp file may remain under {cold.parent} "
+            f"or {local_temp.parent} and can be deleted once no ytm-sync process is running. "
+            "Check the library filesystem (SMB/NFS/FUSE) health/load, or raise "
+            "YTM_SYNC_COLD_MIRROR_TIMEOUT_SECONDS if the storage is simply slow."
+        )
+    error = state["error"]
+    if error is not None:
+        if isinstance(error, StateError):
+            raise error
+        if isinstance(error, (OSError, sqlite3.Error)):
+            raise StateError(
+                f"could not write cold state copy {cold} from active state {active}: {error}"
+            ) from error
+        raise error  # type: ignore[misc]
+    result = state["result"]
+    return result if isinstance(result, Path) else None

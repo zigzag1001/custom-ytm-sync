@@ -23,7 +23,7 @@ src/ytm_sync/
     fs.py              WriteGate, atomic/no-clobber file helpers, ReadOnlyAuditGuard
     state.py           SQLite StateStore (per-root state.sqlite3; relocatable)
   state_paths.py       per-root DB/lock layout: default .ytm-sync/ or YTM_SYNC_STATE_DIR/<root-key>/
-  state_copies.py      cold in-library DB mirror (online backup), bootstrap from cold, existing-DB resolution
+  state_copies.py      cold in-library DB mirror (local SQLite snapshot, plain copy to library, timeout), bootstrap from cold, existing-DB resolution
   console.py           CLI console logging: info/debug levels, -v/--quiet, YTM_SYNC_LOG_LEVEL, timestamped lines
     legacy.py          read-only downloaded.txt parser
     ytmusic.py         yt-dlp flat inspection + single-pass download (staging)
@@ -307,17 +307,39 @@ resolved root path.  The library root, logs, runs, playlists, staging and
 trash stay in the library.  Only the active DB is a live SQLite database.
 
 `state_copies.py` maintains a **cold copy** at the fixed in-library path
-`<root>/.ytm-sync/state.sqlite3` (no root key): `mirror_cold_state(root,
-state_dir)` uses SQLite's online backup API from a read-only connection to the
-active DB into a temporary file in `<root>/.ytm-sync/`, fsyncs, atomically
-replaces the cold file, removes stale cold `-wal`/`-shm`/`-journal` sidecars
-and fsyncs the directory.  The active DB is never modified.  After each
-mutating operation `run_sync` mirrors per root (unless the root was skipped),
-`run_control` mirrors all configured roots after its inner work (including
-unhandled-error capture), and `run_requeue` mirrors at the end; mirror failures
-are appended as errors and force a nonzero exit (root failure for sync/control,
-partial for requeue) while the active DB stays intact.  `StateStore.close()`
-does not mirror implicitly; the service/CLI command boundary owns it.
+`<root>/.ytm-sync/state.sqlite3` (no root key).  `mirror_cold_state(root,
+state_dir, library_timeout=...)` never lets SQLite open or write a database on
+the library filesystem: SQLite's online backup API from a read-only connection
+to the active DB builds a snapshot in the **local** active-state directory
+(`<state_dir>/<root-key>/.state.sqlite3.mirror.<pid>.<token>.local.tmp`),
+`PRAGMA quick_check` validates it there, and only then is the finished
+standalone DB copied as **plain bytes** to a temp file in
+`<root>/.ytm-sync/` (`.state.sqlite3.mirror.<pid>.<token>.tmp`), flushed and
+`fsync`ed, atomically renamed over the cold file, with stale cold
+`-wal`/`-shm`/`-journal` sidecars removed.  No directory fsync is attempted on
+the library filesystem (a known stall point on SMB/NFS/FUSE mounts); the cold
+copy is regenerable and the active DB is authoritative.  The active DB is
+never modified.  Local and library temp files are removed after success or
+ordinary failure; a hard timeout leaves only potentially orphaned temps.
+
+The mirror runs in a daemon worker joined with
+`settings.tools.cold_mirror_timeout_seconds` (`YTM_SYNC_COLD_MIRROR_TIMEOUT_SECONDS`,
+default 60s), covering local snapshot, library write, fsync and rename.  A
+timeout cancels the worker, raises `StateError` naming the last stage reached,
+and leaves the active DB intact/authoritative; an abandoned worker that later
+unblocks notices cancellation before a rename, cleans its temps and exits.
+INFO logs are emitted before each blocking stage (`taking local snapshot`,
+`local snapshot ready ... copying`, `copy written ... fsyncing library temp`,
+`library temp synced; replacing cold copy atomically`, `cold copy replaced`);
+DEBUG adds temp paths, local SQLite steps and periodic copy progress.
+
+After each mutating operation `run_sync` mirrors per root (unless the root was
+skipped), `run_control` mirrors all configured roots after its inner work
+(including unhandled-error capture), and `run_requeue` mirrors at the end;
+mirror failures/timeouts are appended as errors and force a nonzero exit (root
+failure for sync/control, partial for requeue) while the active DB stays
+intact.  `StateStore.close()` does not mirror implicitly; the service/CLI
+command boundary owns it.
 
 When a writable `StateStore` opens and the active DB is missing/empty but the
 cold copy exists, `bootstrap_active_from_cold` validates the cold header/WAL
@@ -650,7 +672,8 @@ Accounting rules:
   requeue/inventory/state (`logger.info`; cold-copy read fallback, bootstrap
   path, mirror path, etc.) and the existing `progress` callback
   (routed through `console_progress`); `-v/--verbose` selects `debug`
-  (candidate lists, batch membership, encode sizes, lock/run-record paths,
+  (cold-mirror temp paths/local backup steps/copy progress, candidate lists,
+  batch membership, encode sizes, lock/run-record paths,
   existing adapter debug logs: yt-dlp inspection/download, rsgain commands,
   MusicBrainz/artwork lookups, Navidrome endpoints/parameter names, ntfy
   accept status);

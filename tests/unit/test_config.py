@@ -293,6 +293,7 @@ def test_retry_and_tool_settings_validation(tmp_path: Path) -> None:
         "YTM_SYNC_REPLAYGAIN_BATCH_SIZE": "25",
         "YTM_SYNC_REPLAYGAIN_DISCOVERY": "safe",
         "YTM_SYNC_REPLAYGAIN_AUDIT_HOURS": "12.5",
+        "YTM_SYNC_COLD_MIRROR_TIMEOUT_SECONDS": "45",
     }
     s = parse_settings(env)
     assert s.retry.max_attempts == 4
@@ -306,6 +307,10 @@ def test_retry_and_tool_settings_validation(tmp_path: Path) -> None:
     assert s.tools.replaygain_batch_size == 25
     assert s.tools.replaygain_discovery == "safe"
     assert s.tools.replaygain_audit_hours == 12.5
+    assert s.tools.cold_mirror_timeout_seconds == 45.0
+    assert parse_settings({"OUTPUT_DIRS": str(tmp_path)}).tools.cold_mirror_timeout_seconds == 60.0
+    with pytest.raises(ConfigError, match="YTM_SYNC_COLD_MIRROR_TIMEOUT_SECONDS"):
+        parse_settings({"OUTPUT_DIRS": str(tmp_path), "YTM_SYNC_COLD_MIRROR_TIMEOUT_SECONDS": "0"})
     # Incremental ReplayGain is the default; values are case-insensitive.
     assert parse_settings({"OUTPUT_DIRS": str(tmp_path)}).tools.replaygain_mode == "incremental"
     assert parse_settings({"OUTPUT_DIRS": str(tmp_path)}).tools.replaygain_batch_size == 50

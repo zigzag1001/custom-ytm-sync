@@ -354,7 +354,43 @@ def test_sync_cli_default_info_logs_full_pipeline_on_stdout_with_pure_summary(
         "Sending ntfy notification: Downloaded 1 song" in full
         or "Notification disabled (no ntfy configured): Downloaded 1 song" in full
     ), full
-    # Cold copy mirror + finish
+    # Cold copy mirror: every blocking stage logs an INFO line, in order, before
+    # the existing "cold state copy updated" milestone.
+    mirror_prefix = f"Cold mirror for {root}: "
+    stage_msgs = [m for m in msgs if m.startswith(mirror_prefix)]
+    assert len(stage_msgs) == 5, stage_msgs
+    assert re.fullmatch(
+        re.escape(mirror_prefix)
+        + r"taking local snapshot of active DB "
+        + re.escape(str(relocated_db))
+        + r" \(\d+ bytes\) for cold copy "
+        + re.escape(str(cold))
+        + r" \.\.\.",
+        stage_msgs[0],
+    ), stage_msgs[0]
+    assert re.fullmatch(
+        re.escape(mirror_prefix)
+        + r"local snapshot ready \(\d+ bytes, quick_check ok\); copying to library temp \.\.\.",
+        stage_msgs[1],
+    ), stage_msgs[1]
+    assert re.fullmatch(
+        re.escape(mirror_prefix) + r"copy written \(\d+ bytes\); fsyncing library temp \.\.\.",
+        stage_msgs[2],
+    ), stage_msgs[2]
+    assert re.fullmatch(
+        re.escape(mirror_prefix) + r"library temp synced; replacing cold copy atomically \.\.\.",
+        stage_msgs[3],
+    ), stage_msgs[3]
+    assert re.fullmatch(
+        re.escape(mirror_prefix) + r"cold copy replaced \(\d+ bytes\)", stage_msgs[4]
+    ), stage_msgs[4]
+    assert msgs.index(stage_msgs[0]) < msgs.index(stage_msgs[1]) < msgs.index(stage_msgs[2]) < msgs.index(stage_msgs[3]) < msgs.index(stage_msgs[4])
+    updated_line = next(m for m in msgs if m.startswith(f"Root {root}: cold state copy updated -> {cold} ("))
+    assert msgs.index(stage_msgs[4]) < msgs.index(updated_line)
+    copied_bytes = int(re.search(r"cold copy replaced \((\d+) bytes\)", stage_msgs[4]).group(1))
+    updated_bytes = int(re.search(r"updated -> .* \((\d+) bytes\)$", updated_line).group(1))
+    assert copied_bytes == updated_bytes == cold.stat().st_size
+    assert stage_msgs[1].count("quick_check ok") == 1
     expect(f"Root {root}: cold state copy updated -> {cold} (")
     expect(f"Root {root}: finished exit=0 (")
     assert re.search(r"Sync run \S+ finished: exit=0 \(root exits: 0\)", full), full
@@ -372,6 +408,15 @@ def test_sync_cli_default_info_logs_full_pipeline_on_stdout_with_pure_summary(
     work = root / ".ytm-sync" / "work"
     assert not work.exists() or list(work.iterdir()) == []
     assert not list(root.rglob("*.log")) or {p.name for p in root.rglob("*.log")} == {"current.log"}
+    # Mirror temps are cleaned on success in BOTH the active state dir and the
+    # library root; SQLite only ran against local active-dir paths.
+    assert not list(state_dir.rglob("*.tmp")), list(state_dir.rglob("*.tmp"))
+    assert not list((root / ".ytm-sync").glob("*.tmp"))
+    assert not list((root / ".ytm-sync").glob(".state.sqlite3*"))
+    assert not list(relocated_db.parent.glob("*.local.tmp"))
+    assert not list(relocated_db.parent.glob(".state.sqlite3*"))
+    # No SQLite journal mode file was ever created under the library root.
+    assert not any(p.name.endswith(("-wal", "-shm", "-journal")) for p in (root / ".ytm-sync").iterdir())
     # Active + cold state were both written; root locks absent.
     assert relocated_db.is_file() and cold.is_file()
     assert not (root / ".ytm-sync" / "locks").exists()
@@ -439,9 +484,47 @@ def test_sync_verbose_before_and_after_subcommand_adds_debug_details(
         ]
         for fragment in expected_debug:
             assert fragment in debug_text, f"missing DEBUG log: {fragment!r}\n--- debug ---\n{debug_text}"
+        # New cold-mirror DEBUG details: temp paths + timeout, directory ensure,
+        # read-only open, local snapshot build/complete.
+        active_dir = state_dir / key
+        local_tmp_re = re.escape(str(active_dir / ".state.sqlite3.mirror.")) + r"\d+\.[0-9a-f]+\.local\.tmp"
+        library_tmp_re = re.escape(str(f.root / ".ytm-sync" / ".state.sqlite3.mirror.")) + r"\d+\.[0-9a-f]+\.tmp"
+        assert any(
+            re.fullmatch(
+                re.escape(f"Cold mirror for {f.root}: ")
+                + r"local temp="
+                + local_tmp_re
+                + r" library temp="
+                + library_tmp_re
+                + r" timeout=60s",
+                m,
+            )
+            for m in debug_msgs
+        ), f"missing mirror temp/timeout DEBUG line:\n{debug_text}"
+        for fragment in (
+            f"Cold mirror for {f.root}: ensuring {f.root / '.ytm-sync'} exists",
+            f"Cold mirror for {f.root}: opening active DB read-only",
+            f"Cold mirror for {f.root}: building local snapshot ",
+            f"Cold mirror for {f.root}: local snapshot complete (",
+        ):
+            assert fragment in debug_text, f"missing mirror DEBUG log: {fragment!r}\n--- debug ---\n{debug_text}"
+        assert any(
+            re.search(
+                re.escape(f"Cold mirror for {f.root}: local snapshot complete (")
+                + r"\d+ bytes, quick_check ok\)",
+                m,
+            )
+            for m in debug_msgs
+        ), debug_text
+        assert any(
+            re.search(re.escape(f"Cold mirror for {f.root}: building local snapshot ") + local_tmp_re + r"$", m)
+            for m in debug_msgs
+        ), debug_text
         # INFO milestones still present in verbose mode.
         assert any(f"Sync run " in m and "writable; 1 root(s): " in m for m in info_msgs)
         assert any("Planning" in m or "Plan " in m for m in info_msgs)
+        assert any(m.startswith(f"Cold mirror for {f.root}: taking local snapshot of active DB ") for m in info_msgs)
+        assert any(m.startswith(f"Cold mirror for {f.root}: cold copy replaced (") for m in info_msgs)
         assert "Done. exit=0 (success)" in out
         assert_last_line(out, "Done. exit=0 (success)")
 
@@ -459,6 +542,12 @@ def test_sync_verbose_before_and_after_subcommand_adds_debug_details(
         "Tag validation passed for",
         "State integrity check passed for",
         "Structured run record written:",
+        "local temp=",
+        "library temp=",
+        "ensuring ",
+        "opening active DB read-only",
+        "building local snapshot",
+        "local snapshot complete",
     ):
         assert fragment not in out_default, f"default info run leaked DEBUG detail: {fragment!r}"
     # The verbose runs wrote real run records; the default run did too.

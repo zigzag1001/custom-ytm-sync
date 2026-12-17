@@ -6,6 +6,8 @@ import os
 import sqlite3
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -22,6 +24,8 @@ from ytm_sync.state_copies import (
     state_db_exists,
 )
 from ytm_sync.state_paths import lock_dir, root_key, state_db_path
+
+import ytm_sync.state_copies as state_copies_module
 
 
 def test_root_key_and_paths_are_deterministic_and_distinct(tmp_path: Path) -> None:
@@ -374,3 +378,100 @@ def test_mirror_failure_is_reported_and_leaves_active_untouched(tmp_path: Path) 
     with StateStore.open(root, read_only=True, state_dir=state) as ro:
         assert ro.get_meta("marker") == "active-still-good"
     assert sorted(p.name for p in root.iterdir()) == [".ytm-sync"]
+
+
+def test_mirror_takes_sqlite_snapshot_locally_then_plain_copies_to_library(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "music"
+    root.mkdir()
+    state = tmp_path / "host-state"
+    _write_active(root, state, "local-snapshot-value")
+    opened: list[str] = []
+    real_connect = sqlite3.connect
+
+    def recording_connect(database: os.PathLike[str] | str, *args: object, **kwargs: object):
+        opened.append(str(database))
+        return real_connect(database, *args, **kwargs)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(state_copies_module.sqlite3, "connect", recording_connect)
+        cold = mirror_cold_state(root, state)
+
+    assert cold == cold_state_db_path(root)
+    # SQLite (online backup + quick_check) only ever touches the local active
+    # state directory (and its local snapshot), never the library filesystem.
+    library_dir = str(root / ".ytm-sync")
+    assert len(opened) == 2, opened
+    assert all(library_dir not in path for path in opened), opened
+    assert opened[0].startswith("file:") and opened[0].endswith("?mode=ro"), opened
+    assert opened[1].startswith(str(state)) and opened[1].endswith(".local.tmp"), opened
+    # The library-side work is a plain byte copy to a temp file + atomic rename:
+    # no SQLite sidecars/locks/temps and a valid standalone cold DB remain.
+    assert not list((root / ".ytm-sync").glob("*.tmp"))
+    assert not list(state.rglob("*.tmp"))
+    for suffix in ("-wal", "-shm", "-journal"):
+        assert not Path(str(cold) + suffix).exists()
+    assert not (root / ".ytm-sync" / "locks").exists()
+    with StateStore.open(root, read_only=True) as from_cold:
+        assert from_cold.get_meta("marker") == "local-snapshot-value"
+    # Active WAL is not modified by taking the snapshot.
+    with StateStore.open(root, state_dir=state) as active:
+        assert active.get_meta("marker") == "local-snapshot-value"
+
+
+def test_mirror_timeout_reports_step_and_does_not_hang_or_touch_active(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "music"
+    root.mkdir()
+    state = tmp_path / "host-state"
+    _write_active(root, state, "first")
+    cold = mirror_cold_state(root, state)
+    assert cold is not None
+    with StateStore.open(root, state_dir=state) as store:
+        store.set_meta("marker", "second")
+
+    release = threading.Event()
+    entered = threading.Event()
+    real_replace = os.replace
+
+    def blocking_replace(src: os.PathLike[str] | str, dst: os.PathLike[str] | str) -> None:
+        entered.set()
+        release.wait(10)
+        real_replace(src, dst)
+
+    monkeypatch.setattr(state_copies_module.os, "replace", blocking_replace)
+    started = time.monotonic()
+    try:
+        with pytest.raises(StateError) as excinfo:
+            mirror_cold_state(root, state, library_timeout=2.0)
+        elapsed = time.monotonic() - started
+        message = str(excinfo.value)
+        assert entered.is_set()
+        assert elapsed < 6.0, elapsed
+        assert "timed out after 2s while atomically replacing cold copy" in message
+        assert "active DB" in message and "intact" in message
+        assert "stale temp file may remain" in message
+        # Active committed state is intact and authoritative while the library
+        # side is stuck; the old cold copy was not replaced yet.
+        with StateStore.open(root, read_only=True, state_dir=state) as ro:
+            assert ro.db_path == state_db_path(root, state)
+            assert ro.get_meta("marker") == "second"
+        with StateStore.open(root, read_only=True) as old_cold:
+            assert old_cold.db_path == cold
+            assert old_cold.get_meta("marker") == "first"
+    finally:
+        release.set()
+    # Once the abandoned worker's I/O returns, it notices cancellation, does
+    # not report a second error, cleans its local temp and exits.
+    deadline = time.monotonic() + 5.0
+    leftovers: list[Path] = []
+    while time.monotonic() < deadline:
+        leftovers = list((root / ".ytm-sync").glob("*.tmp")) + list(state.rglob("*.tmp"))
+        if not leftovers:
+            break
+        time.sleep(0.02)
+    assert leftovers == []
+    with StateStore.open(root, read_only=True) as from_cold:
+        assert from_cold.get_meta("marker") == "second"
