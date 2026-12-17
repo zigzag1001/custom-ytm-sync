@@ -215,10 +215,16 @@ class ToolSettings:
     rsgain: str = "rsgain"
     rsgain_timeout: float = 1800.0
     # incremental: only files new/changed since the per-root ReplayGain ledger
-    # was last updated; full: rsgain easy over the whole root every pass;
+    # was last updated; full: rsgain easy -S over the whole root every pass;
+    # full-force: rsgain easy without -S (rewrite existing ReplayGain tags);
     # off: never invoke rsgain.
     replaygain_mode: str = "incremental"
     replaygain_batch_size: int = 50
+    # Directory-mtime discovery index: fast (skip statting files in unchanged
+    # dirs; periodic audit catches in-place edits), safe (cache directory
+    # listings but still stat every audio file), full (walk everything).
+    replaygain_discovery: str = "fast"
+    replaygain_audit_hours: float = 24.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -508,9 +514,9 @@ def parse_settings(
     )
 
     replaygain_mode = (_optional_text(source.get("YTM_SYNC_REPLAYGAIN_MODE")) or "incremental").lower()
-    if replaygain_mode not in {"incremental", "full", "off"}:
+    if replaygain_mode not in {"incremental", "full", "full-force", "off"}:
         raise ConfigError(
-            "YTM_SYNC_REPLAYGAIN_MODE must be one of: incremental, full, off; "
+            "YTM_SYNC_REPLAYGAIN_MODE must be one of: incremental, full, full-force, off; "
             f"got {replaygain_mode!r}"
         )
     replaygain_batch_size = _parse_int(
@@ -519,6 +525,21 @@ def parse_settings(
         default=50,
         minimum=1,
         maximum=1000,
+    )
+    replaygain_discovery = (
+        _optional_text(source.get("YTM_SYNC_REPLAYGAIN_DISCOVERY")) or "fast"
+    ).lower()
+    if replaygain_discovery not in {"fast", "safe", "full"}:
+        raise ConfigError(
+            "YTM_SYNC_REPLAYGAIN_DISCOVERY must be one of: fast, safe, full; "
+            f"got {replaygain_discovery!r}"
+        )
+    replaygain_audit_hours = _parse_float(
+        "YTM_SYNC_REPLAYGAIN_AUDIT_HOURS",
+        source.get("YTM_SYNC_REPLAYGAIN_AUDIT_HOURS"),
+        default=24.0,
+        minimum=0.0,
+        maximum=87600.0,
     )
     tools = ToolSettings(
         ffmpeg=_optional_text(source.get("YTM_SYNC_FFMPEG")) or "ffmpeg",
@@ -535,6 +556,8 @@ def parse_settings(
         ),
         replaygain_mode=replaygain_mode,
         replaygain_batch_size=replaygain_batch_size,
+        replaygain_discovery=replaygain_discovery,
+        replaygain_audit_hours=replaygain_audit_hours,
     )
 
     # Redaction is a defensive net for logs/error strings, not a substitute

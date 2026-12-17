@@ -530,10 +530,13 @@ message, optional basic auth; timeout; 2xx required; logs and returns False on
 any failure; NEVER raises into pipeline.  `read_only` runs must not call send.
 
 `RsgainAdapter(executable="rsgain", *, timeout=1800.0, runner=subprocess.run)`:
-`run(root: Path, *, read_only: bool = False) -> None`; if read_only raise
-ReadOnlyViolation (or caller skips); runs `[exe, "easy", "-p", "no_album",
-"-S", str(root)]`, no shell, timeout, nonzero -> `ReplayGainError` with stderr
-tail.  Full-root mode (`YTM_SYNC_REPLAYGAIN_MODE=full`) only.
+`run(root: Path, *, skip_existing: bool = True, read_only: bool = False) -> None`
+and `command(root, *, skip_existing=True)`; if read_only raise
+ReadOnlyViolation (or caller skips).  `skip_existing=True` runs
+`[exe, "easy", "-p", "no_album", "-S", str(root)]` (`full` mode);
+`skip_existing=False` omits `-S` and runs `[exe, "easy", "-p", "no_album",
+str(root)]` (`full-force` mode, rewriting already-present ReplayGain tags).
+No shell, timeout, nonzero -> `ReplayGainError` with stderr tail.
 
 `run_files(root, files, *, skip_existing=True, read_only=False)` and
 `command_files(files, *, skip_existing=True)` implement explicit-file Custom
@@ -593,22 +596,52 @@ Accounting rules:
   `<artists> – <title> [<album>]  <video_id>  → <relative_path>`.  Read-only
   leaves both untouched.  Structured run JSON under `.ytm-sync/runs/` in
   read-write; stdout in read-only (`--json` optional).
-- Maintenance: `discover_audio_files` walks all rsgain-supported audio under
-  the root (skipping `.ytm-sync`, `playlists`, hidden dirs and symlinks) and
-  plans against the `replaygain_files` ledger.  Incremental (default): only
-  new files (`skip_existing=True`) and changed/previously-failed files
-  (`skip_existing=False`) are passed to `rsgain custom`; batches follow
-  `YTM_SYNC_REPLAYGAIN_BATCH_SIZE`; batch failure retries per file; ledger rows
-  are written with post-scan facts (pruning missing files); failures stay
-  `failed` for retry and mark maintenance failed (exit 11).  No candidates =>
-  no rsgain invocation, status `ok`.  Full mode: `rsgain.run(root)`, then all
-  discovered files recorded `ok` with post-run facts and stale rows pruned;
-  failure leaves the ledger unchanged for retry.  `off` => `disabled`, no
-  calls.  Read-only never calls rsgain or writes the ledger: reports
-  `would_run` with counts when candidates exist (or any audio in full mode),
-  otherwise `ok`; planned write recorded for `would_run`.  Per-root failures
-  isolated; state integrity check; reconcile.  Exit codes in
-  `exit_codes.py`.
+- Maintenance: all rsgain-supported audio under the root is discovered
+  (skipping `.ytm-sync`, `playlists`, hidden dirs and symlinks) and planned
+  against the `replaygain_files` ledger.  `maintenance.py` owns:
+  - `discover_audio_files(root)` — complete walk (legacy/full helper).
+  - `discover_audio_files_indexed(root, previous, *, now, force_full=False,
+    discovery="fast", force_dirs=(), extensions=...)` — directory-mtime index.
+    `fast`: unchanged directories reuse cached file facts (zero per-file
+    stats); `safe`: cached listings but every known audio file is statted;
+    `full` uses `discover_audio_files` and no index.  Index entries hold the
+    directory `mtime_ns`, child rel paths and immediate audio file
+    `(rel, size, mtime)` tuples; `last_verified_at` drives the audit interval
+    (`YTM_SYNC_REPLAYGAIN_AUDIT_HOURS`, default 24, 0 disables).  Invalid,
+    corrupt, extension-mismatched or missing indexes fall back to a full
+    scan.  Hint paths force their ancestor directories open regardless of
+    mtime.  Serialized index lives in state `meta` key
+    `replaygain_directory_index` (no schema bump).
+  - `plan_replaygain(files, ledger)` — pure classification into new, changed
+    (different size/mtime or previous failure), up-to-date and stale rows.
+  - `run_replaygain_maintenance(...)` — incremental (default): new/baseline
+    files via `rsgain custom ... -S` (`skip_existing=True`); changed/failed
+    via custom without `-S`; batches follow `YTM_SYNC_REPLAYGAIN_BATCH_SIZE`;
+    batch failure retries per file; ledger rows use post-scan facts (pruning
+    missing files); failures stay `failed` for retry and mark maintenance
+    failed (exit 11); no candidates => no rsgain call, status `ok`.  `full`:
+    `rsgain.run(root)` (`-S`); `full-force`: `rsgain.run(root,
+    skip_existing=False)` (no `-S`, rewrites all tags); both use full
+    discovery, then record all discovered files `ok` with post-run facts,
+    prune stale rows and refresh the index; failure leaves the ledger
+    unchanged for retry.  `off` => `disabled`, full-walk totals, no calls, no
+    ledger/index writes.  Write-mode index persistence: post-RG facts for
+    candidates/all files are applied to the index; full scans refresh
+    `last_verified_at`; `safe` refreshes it on every write pass; stale index
+    is cleared when `discovery=full` runs.  Read-only never calls rsgain or
+    writes ledger/index/meta: reports `would_run` with counts when candidates
+    exist (or any audio in full/full-force), otherwise `ok`; planned write
+    recorded for `would_run`.  `MaintenanceResult` carries
+    `replaygain_discovery`, `replaygain_dirs_scanned`,
+    `replaygain_dirs_cached`, `replaygain_files_statted` in addition to the
+    ledger counts.  Per-root failures isolated; state integrity check;
+    reconcile.  Exit codes in `exit_codes.py`.
+- Sync passes relative paths of `saved`/`recovered` outcomes as
+  `hint_paths` to ReplayGain maintenance, so downloads are scanned immediately
+  even when directory mtimes lag on a network mount.
+  Writable passes rotate/write `current.log`/`last.log` in the root, so the
+  root directory mtime changes every pass and `fast` always rescans the root
+  directory; unchanged audio subdirectories stay cached.
 
 ## Testing expectations
 

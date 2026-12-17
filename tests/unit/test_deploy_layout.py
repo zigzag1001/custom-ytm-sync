@@ -78,6 +78,8 @@ def test_env_example_documents_read_only_and_incremental_replaygain() -> None:
     assert "YTM_SYNC_READ_ONLY = 0" in text
     assert "YTM_SYNC_REPLAYGAIN_MODE = incremental" in text
     assert "YTM_SYNC_REPLAYGAIN_BATCH_SIZE = 50" in text
+    assert "YTM_SYNC_REPLAYGAIN_DISCOVERY = fast" in text
+    assert "YTM_SYNC_REPLAYGAIN_AUDIT_HOURS = 24" in text
     assert "NAVI_PATH_MAP" in text
 
 
@@ -88,5 +90,8 @@ def test_readme_documents_single_compose_workflow_and_incremental_replaygain() -
     assert "forcron.sh sync" in text
     assert "forcron.sh control" in text
     assert "Incremental ReplayGain" in text
+    assert "full-force" in text
+    assert "--force-replaygain" in text
+    assert "YTM_SYNC_REPLAYGAIN_DISCOVERY" in text
     assert "docker-compose.cron" not in text
     assert "forcron_2.sh" not in text

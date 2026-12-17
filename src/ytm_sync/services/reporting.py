@@ -106,6 +106,10 @@ class MaintenanceResult:
     replaygain_processed: int = 0
     replaygain_failed_files: int = 0
     replaygain_pruned: int = 0
+    replaygain_discovery: str = ""
+    replaygain_dirs_scanned: int = 0
+    replaygain_dirs_cached: int = 0
+    replaygain_files_statted: int = 0
     integrity: str = "not_run"  # not_run | ok | failed
     integrity_errors: list[str] = field(default_factory=list)
     reconciled: bool = False
@@ -123,6 +127,10 @@ class MaintenanceResult:
             "replaygain_processed": self.replaygain_processed,
             "replaygain_failed_files": self.replaygain_failed_files,
             "replaygain_pruned": self.replaygain_pruned,
+            "replaygain_discovery": self.replaygain_discovery,
+            "replaygain_dirs_scanned": self.replaygain_dirs_scanned,
+            "replaygain_dirs_cached": self.replaygain_dirs_cached,
+            "replaygain_files_statted": self.replaygain_files_statted,
             "integrity": self.integrity,
             "integrity_errors": list(self.integrity_errors),
             "reconciled": self.reconciled,
@@ -313,7 +321,15 @@ def render_root_summary(result: RootRunResult) -> str:
                 f"failed={result.maintenance.replaygain_failed_files}, "
                 f"pruned={result.maintenance.replaygain_pruned})"
             )
-        lines.append(f"  maintenance: replaygain={rg}{rg_detail} integrity={ig}")
+        maintenance_line = f"  maintenance: replaygain={rg}{rg_detail} integrity={ig}"
+        if result.maintenance.replaygain_discovery:
+            maintenance_line += (
+                f" [discovery={result.maintenance.replaygain_discovery}; "
+                f"dirs_scanned={result.maintenance.replaygain_dirs_scanned}, "
+                f"dirs_cached={result.maintenance.replaygain_dirs_cached}, "
+                f"files_statted={result.maintenance.replaygain_files_statted}]"
+            )
+        lines.append(maintenance_line)
         if result.maintenance.replaygain_error:
             lines.append(f"    replaygain error: {result.maintenance.replaygain_error}")
         for issue in result.maintenance.integrity_errors:

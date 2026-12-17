@@ -219,10 +219,15 @@ Key settings:
   (0 = never auto-retry unavailable; e.g. 30 rechecks monthly), MusicBrainz
   threshold/rate/timeout, yt-dlp socket timeout, HTTP timeout, ffmpeg/rsgain
   binaries and timeouts. Invalid values are fatal configuration errors.
-- ReplayGain: `YTM_SYNC_REPLAYGAIN_MODE` is `incremental` (default), `full`, or
-  `off`; `YTM_SYNC_REPLAYGAIN_BATCH_SIZE` (default 50) caps files per rsgain
-  invocation. `ytm-sync sync --full-replaygain` forces a one-off full sweep.
-  See [Incremental ReplayGain](#incremental-replaygain).
+- ReplayGain: `YTM_SYNC_REPLAYGAIN_MODE` is `incremental` (default), `full`,
+  `full-force`, or `off`; `YTM_SYNC_REPLAYGAIN_BATCH_SIZE` (default 50) caps
+  files per rsgain invocation. `YTM_SYNC_REPLAYGAIN_DISCOVERY` is `fast`
+  (default), `safe`, or `full`; `YTM_SYNC_REPLAYGAIN_AUDIT_HOURS` (default 24,
+  `0` = no periodic audit) controls how quickly `fast` notices in-place edits
+  of existing files. `ytm-sync sync --full-replaygain` forces a one-off
+  whole-root check with `-S`; `ytm-sync sync --force-replaygain` forces a
+  one-off whole-root rewrite without `-S`. See
+  [Incremental ReplayGain](#incremental-replaygain).
 
 Secrets are never placed in `repr(settings)` or structured run records. Log and
 error strings pass through redaction for password/salt/token values (at least 4
@@ -299,9 +304,9 @@ ledger (`replaygain_files` in its state DB) of every rsgain-supported audio file
 under the root — not only files managed by ytm-sync — with the file's size,
 mtime (ns) and scan status **after** the last ReplayGain pass. On every sync:
 
-- All audio files under the root are enumerated and `stat`-ed (a cheap
-  directory walk; unchanged files are neither opened nor decoded). Files in
-  `.ytm-sync`, `playlists`, hidden directories and symlinks are ignored.
+- Audio files under the root are discovered using the directory index (see
+  below); unchanged files are neither opened nor decoded. Files in `.ytm-sync`,
+  `playlists`, hidden directories and symlinks are ignored.
 - A file whose ledger row is `ok` and whose `(size_bytes, mtime_ns)` still match
   is skipped without invoking rsgain.
 - A file not in the ledger (new download from this pass, a newly adopted or
@@ -323,30 +328,99 @@ mtime (ns) and scan status **after** the last ReplayGain pass. On every sync:
 - If every file is up to date, **rsgain is not invoked at all**. The second
   pass after a download only scans the newly downloaded track(s).
 
+#### Discovery: directory-mtime index (`fast` / `safe` / `full`)
+
+Steady-state syncs should not have to walk and stat every file in a large
+library. `YTM_SYNC_REPLAYGAIN_DISCOVERY` selects how audio files are found:
+
+| Value | Behaviour |
+| --- | --- |
+| `fast` (default) | A per-root directory index (`replaygain_directory_index` in state `meta`) caches each directory's `mtime_ns`, immediate child directories and audio file facts. Each sync stats directories; a directory whose mtime is unchanged reuses its cached file fingerprints **without listing or statting its files**. |
+| `safe` | Uses the same directory cache to avoid re-reading unchanged directories, but still `stat`s every known audio file each sync. In-place edits of existing files are detected immediately, at the cost of one file stat per audio file. |
+| `full` | No index is used or saved; every sync performs the complete directory walk and file stat (the pre-index behavior). Any older index is cleared, so switching back to `fast`/`safe` rebuilds it. |
+
+With `fast`:
+
+- **Adding, removing, moving or renaming** a file changes its directory's
+  mtime, so new downloads, files dropped in by other tools, deletions and
+  repairs at a new path are detected immediately without waiting for an audit.
+  This also covers external tools that rewrite a file by writing a temporary
+  file and renaming it over the original (the directory entry changes).
+- **Editing an existing file in place** does not change the directory mtime, so
+  its changed size/mtime is not noticed until the periodic audit, an explicit
+  full / full-force run, or `safe` discovery. The audit runs when
+  `now - last_verified_at >= YTM_SYNC_REPLAYGAIN_AUDIT_HOURS` (default **24**
+  hours; `0` disables the periodic audit, leaving only explicit full /
+  full-force runs to catch in-place edits). A full audit scans every directory
+  and stats every audio file, then resets `last_verified_at`.
+- **Files published or recovered by the current sync pass are always hinted.**
+  The sync passes those relative paths to maintenance, which forces the
+  containing directories to be rescanned and their files statted even if the
+  directory mtime appears unchanged. A freshly downloaded track is therefore
+  scanned in the same pass even on a network mount with lagging directory
+  timestamps.
+- After rsgain runs, index entries for affected files are rewritten with
+  their **post-scan** size/mtime; non-candidates keep their cached facts. The
+  next pass is a zero-stat, zero-rsgain steady state until something changes
+  or the audit is due.
+- A missing, corrupt, truncated or extension-mismatched index is ignored and
+  rebuilt with a full scan (never trusted to skip files); the index lives in
+  the existing `meta` table, so there is no schema bump beyond v2.
+
+The maintenance summary shows the discovery work in a bracket after
+`integrity=...`, e.g.
+`[discovery=fast; dirs_scanned=0, dirs_cached=42, files_statted=0]`; the run
+JSON carries `replaygain_discovery`, `replaygain_dirs_scanned`,
+`replaygain_dirs_cached` and `replaygain_files_statted`. On a large album tree
+with nothing changed, `fast` needs one directory stat per directory instead of
+statting every track.
+
+Note that a writable sync rotates/writes `current.log`/`last.log` in the
+library root, which changes the root directory's mtime. The root directory is
+therefore rescanned on every writable `fast` pass (so audio files placed
+directly in the root are statted each pass and root-level in-place edits are
+caught immediately); artist/album subdirectories remain cached. `discovery=full`
+ignores the index entirely; `safe` trades the last per-file stat savings for
+immediate in-place-edit detection.
+
+#### ReplayGain modes
+
+| `YTM_SYNC_REPLAYGAIN_MODE` / flag | rsgain invocation | Use |
+| --- | --- | --- |
+| `incremental` (default) | Explicit files: new/baseline `rsgain custom ... -S -- <files>`; changed/failed `rsgain custom ... -- <files>` (no `-S`) | Normal operation |
+| `full` / `sync --full-replaygain` | `rsgain easy -p no_album -S <root>` | Whole-root repair sweep: checks every file; files already carrying ReplayGain are skipped by `-S` |
+| `full-force` / `sync --force-replaygain` | `rsgain easy -p no_album <root>` (**no `-S`**) | Force recompute/rewrite ReplayGain tags for every audio file, including already-tagged files |
+| `off` | none | Disable ReplayGain; no ledger or index writes |
+
+`full` and `full-force` always perform a full directory discovery and refresh
+the index/ledger afterwards. They differ only in `-S`: `full` is the legacy
+whole-root check/repair; `full-force` is the explicit "I changed scanner
+settings or want to normalize tags written by another tool, rewrite
+everything" switch. `--full-replaygain` and `--force-replaygain` are mutually
+exclusive and override the configured mode for that one pass.
+
 The first incremental run on a pre-existing library (no ledger yet) treats all
 existing audio as candidates and passes them with `-S`: files already carrying
 ReplayGain from the old tool are skipped by rsgain (cheap tag check, no audio
 re-analysis), while files missing ReplayGain get tagged. That establishes the
-baseline once; no full root sweep is needed afterwards. For a whole-root
-repair sweep use `ytm-sync sync --full-replaygain` or
-`YTM_SYNC_REPLAYGAIN_MODE=full` (legacy `rsgain easy -p no_album -S <root>`,
-then the ledger is refreshed): rsgain checks every audio file under the root
-and tags any without ReplayGain, while files already carrying ReplayGain are
-skipped by `-S`. Forcing recomputation of an already-tagged file happens
-automatically in incremental mode when its size/mtime changes; `off` disables
-ReplayGain. Read-only runs never invoke rsgain or update the ledger; they
-report `replaygain=would_run` with candidate/new/changed counts when files
-need scanning, or `ok` when up to date.
+baseline once; no full root sweep is needed afterwards. In incremental mode a
+changed file is force-rescanned without `-S` automatically when its new
+size/mtime is seen.
+
+Read-only runs never invoke rsgain and never update the ledger or directory
+index (the in-memory snapshot may be used for planning). They report
+`replaygain=would_run` with candidate/new/changed counts when files need
+scanning (`full-force` reports `would_run` for any audio, with an
+"existing tags rewritten" plan), or `ok` when up to date. If the audit is due,
+a read-only `fast` pass performs the full discovery in memory only; it does not
+persist a refreshed index or advance `last_verified_at`.
 
 Maintenance summary fields (human summary and run JSON) include
 `replaygain_mode`, `replaygain_total_files`, `replaygain_candidates`,
 `replaygain_new_files`, `replaygain_changed_files`, `replaygain_processed`,
-`replaygain_failed_files` and `replaygain_pruned`.
-
-The directory walk/stat pass is still O(files) per sync — that is how new
-external files are discovered without relying on OS-specific filesystem
-watchers. The expensive part (decoding audio and rewriting tags) happens only
-for ledger misses.
+`replaygain_failed_files`, `replaygain_pruned`, `replaygain_discovery`,
+`replaygain_dirs_scanned`, `replaygain_dirs_cached` and
+`replaygain_files_statted`.
 
 ### Archive and identity model
 
@@ -528,6 +602,22 @@ Navidrome (guest, GET-only):
   mtime_ns, including directories); `sync --full-replaygain` ran the real
   `rsgain easy -p no_album -S <root>`, refreshed the ledger, and the following
   incremental pass made zero rsgain calls.
+- real rsgain 3.6 full-force vs full: with the Opus file's ReplayGain tags
+  deliberately tampered to `REPLAYGAIN_TRACK_GAIN=-9.99 dB` plus an album-gain
+  tag, `sync --force-replaygain` invoked `rsgain easy -p no_album /verify/lib`
+  (no `-S`) and rewrote them to the real `3.75 dB` / `0.125854` peak with no
+  album gain; after re-tampering, `sync --full-replaygain` invoked
+  `rsgain easy -p no_album -S /verify/lib` and skipped the already-tagged
+  file, leaving `-9.99 dB` intact (as `-S` is designed to do). A following
+  incremental `fast` pass reported `discovery=fast; dirs_scanned=1,
+  dirs_cached=2, files_statted=0` and made zero rsgain calls.
+- real directory-index behaviour in the container: adding a new external file
+  to an existing album directory was detected on the next `fast` incremental
+  pass with only that file passed to `custom ... -S`; touching an existing
+  file in place (mtime change, no directory-entry change) was deferred by
+  `fast` (zero calls) and then detected immediately with
+  `YTM_SYNC_REPLAYGAIN_DISCOVERY=safe`, which force-rescanned only that file
+  without `-S` and rewrote its ReplayGain tags.
 
 Not verified live here: a real Navidrome `del`/`spoticheck` mutation
 (deliberately not exercised against the host's production playlists;
@@ -552,8 +642,12 @@ environment; Docker/rsgain checks used a temporary mounted root).
   establishes the ledger by passing existing audio to rsgain with `-S` (files
   already carrying ReplayGain are skipped by rsgain; untagged files are tagged);
   later passes touch only new/changed/external files. Use
-  `YTM_SYNC_REPLAYGAIN_MODE=full` or `sync --full-replaygain` for the old
-  whole-root sweep, or `off` to disable it.
+  `YTM_SYNC_REPLAYGAIN_MODE=full` / `sync --full-replaygain` for the legacy
+  whole-root `-S` check, `full-force` / `sync --force-replaygain` to rewrite
+  existing ReplayGain tags for the whole root, or `off` to disable ReplayGain.
+  Directory discovery is indexed (`YTM_SYNC_REPLAYGAIN_DISCOVERY=fast` by
+  default); new/removed files are seen immediately, while in-place edits of
+  existing files wait for the 24h audit unless `safe` discovery is selected.
 - `downloaded.txt` is imported once into SQLite and never modified again.
   Backups of the pruned text archive are obsolete; missing entries become a
   repair state instead of being silently forgotten.

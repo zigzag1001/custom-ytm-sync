@@ -1464,7 +1464,10 @@ def test_replaygain_failure_in_first_root_is_isolated_and_later_root_still_runs(
     assert second.maintenance.replaygain_error == ""
     assert second.maintenance.integrity == "ok"
     # Full mode: one whole-root run per root, never explicit-file scans.
-    assert fx.rsgain.full_calls == [settings.roots[0], settings.roots[1]]
+    assert [(c.root, c.skip_existing) for c in fx.rsgain.full_calls] == [
+        (settings.roots[0], True),
+        (settings.roots[1], True),
+    ]
     assert fx.rsgain.file_calls == []
     assert fx.notifier.calls == []
     # Both roots still got their state database, session log and run record.

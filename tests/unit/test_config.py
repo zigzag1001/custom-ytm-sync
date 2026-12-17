@@ -291,6 +291,8 @@ def test_retry_and_tool_settings_validation(tmp_path: Path) -> None:
         "YTM_SYNC_RSGAIN": "/opt/rsgain",
         "YTM_SYNC_REPLAYGAIN_MODE": "full",
         "YTM_SYNC_REPLAYGAIN_BATCH_SIZE": "25",
+        "YTM_SYNC_REPLAYGAIN_DISCOVERY": "safe",
+        "YTM_SYNC_REPLAYGAIN_AUDIT_HOURS": "12.5",
     }
     s = parse_settings(env)
     assert s.retry.max_attempts == 4
@@ -302,10 +304,18 @@ def test_retry_and_tool_settings_validation(tmp_path: Path) -> None:
     assert s.tools.rsgain == "/opt/rsgain"
     assert s.tools.replaygain_mode == "full"
     assert s.tools.replaygain_batch_size == 25
+    assert s.tools.replaygain_discovery == "safe"
+    assert s.tools.replaygain_audit_hours == 12.5
     # Incremental ReplayGain is the default; values are case-insensitive.
     assert parse_settings({"OUTPUT_DIRS": str(tmp_path)}).tools.replaygain_mode == "incremental"
     assert parse_settings({"OUTPUT_DIRS": str(tmp_path)}).tools.replaygain_batch_size == 50
     assert parse_settings({"YTM_SYNC_REPLAYGAIN_MODE": "OFF"}).tools.replaygain_mode == "off"
+    assert parse_settings({"YTM_SYNC_REPLAYGAIN_MODE": "full-force"}).tools.replaygain_mode == "full-force"
+    defaults = parse_settings({"OUTPUT_DIRS": str(tmp_path)})
+    assert defaults.tools.replaygain_discovery == "fast"
+    assert defaults.tools.replaygain_audit_hours == 24.0
+    assert parse_settings({"YTM_SYNC_REPLAYGAIN_DISCOVERY": "FULL"}).tools.replaygain_discovery == "full"
+    assert parse_settings({"YTM_SYNC_REPLAYGAIN_AUDIT_HOURS": "0"}).tools.replaygain_audit_hours == 0.0
     for bad in (
         {"YTM_SYNC_RETRY_MAX_ATTEMPTS": "0"},
         {"YTM_SYNC_RETRY_BASE_SECONDS": "20", "YTM_SYNC_RETRY_MAX_SECONDS": "10"},
@@ -315,6 +325,10 @@ def test_retry_and_tool_settings_validation(tmp_path: Path) -> None:
         {"YTM_SYNC_REPLAYGAIN_MODE": "sometimes"},
         {"YTM_SYNC_REPLAYGAIN_BATCH_SIZE": "0"},
         {"YTM_SYNC_REPLAYGAIN_BATCH_SIZE": "1001"},
+        {"YTM_SYNC_REPLAYGAIN_DISCOVERY": "turbo"},
+        {"YTM_SYNC_REPLAYGAIN_AUDIT_HOURS": "-1"},
+        {"YTM_SYNC_REPLAYGAIN_AUDIT_HOURS": "nan"},
+        {"YTM_SYNC_REPLAYGAIN_AUDIT_HOURS": "abc"},
     ):
         with pytest.raises(ConfigError):
             parse_settings({"OUTPUT_DIRS": str(tmp_path), **bad})

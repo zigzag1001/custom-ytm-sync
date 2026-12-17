@@ -2,9 +2,11 @@
 
 Two invocation styles are exposed:
 
-* :meth:`RsgainAdapter.run` / :meth:`RsgainAdapter.command` — the legacy
-  whole-root sweep ``rsgain easy -p no_album -S <root>`` (used by
-  ``YTM_SYNC_REPLAYGAIN_MODE=full``).
+* :meth:`RsgainAdapter.run` / :meth:`RsgainAdapter.command` — the whole-root
+  Easy-mode sweep ``rsgain easy -p no_album [-S] <root>``.  ``skip_existing``
+  defaults to true (legacy ``-S``); ``skip_existing=False`` (used by
+  ``YTM_SYNC_REPLAYGAIN_MODE=full-force``) removes ``-S`` so existing
+  ReplayGain tags are rewritten.
 * :meth:`RsgainAdapter.run_files` / :meth:`RsgainAdapter.command_files` —
   ``rsgain custom -s i -c p -l -18 -q [-S] -- <files...>`` for explicit
   new/changed files.  The flags reproduce the ``no_album`` Easy-mode preset
@@ -78,10 +80,19 @@ class RsgainAdapter:
     def timeout(self) -> float:
         return self._timeout
 
-    def command(self, root: Path) -> list[str]:
-        """Return the exact argv used for ``root`` (no shell involved)."""
+    def command(self, root: Path, *, skip_existing: bool = True) -> list[str]:
+        """Return the exact Easy-mode argv for ``root`` (no shell involved).
 
-        return [str(self._executable), "easy", "-p", "no_album", "-S", str(root)]
+        ``skip_existing=True`` adds ``-S`` (legacy ``full`` behaviour);
+        ``skip_existing=False`` omits it so rsgain force-recomputes/rewrites
+        ReplayGain tags for already-tagged files (``full-force``).
+        """
+
+        command = [str(self._executable), "easy", "-p", "no_album"]
+        if skip_existing:
+            command.append("-S")
+        command.append(str(root))
+        return command
 
     def command_files(
         self,
@@ -116,7 +127,13 @@ class RsgainAdapter:
         command.extend(str(path) for path in files)
         return command
 
-    def run(self, root: Path, *, read_only: bool = False) -> None:
+    def run(
+        self,
+        root: Path,
+        *,
+        skip_existing: bool = True,
+        read_only: bool = False,
+    ) -> None:
         """Apply ReplayGain over the whole ``root`` (Easy mode).
 
         Raises :class:`ReadOnlyViolation` without invoking the runner when
@@ -130,7 +147,10 @@ class RsgainAdapter:
                 f"ReplayGain tagging is disabled in read-only mode (rsgain would modify files under {root})"
             )
 
-        self._run_command(self.command(root), context=str(root))
+        self._run_command(
+            self.command(root, skip_existing=skip_existing),
+            context=str(root),
+        )
 
     def run_files(
         self,

@@ -151,7 +151,8 @@ def test_legacy_no_ledger_baseline_uses_skip_existing_then_second_pass_is_noop(
     fp2_before = file_fingerprint(root / rel2)
     yt, rsgain, fx = make_fx()
     clock = FakeClock()
-    settings = make_settings([root])
+    settings = make_settings([root])  # default incremental + fast discovery
+    assert settings.tools.replaygain_discovery == "fast"
 
     # ---- baseline pass: no ledger -> all discovered audio are new, -S --------
     first = run_sync(settings, adapters=fx.adapters(), clock=clock, run_id="rg-baseline-1")
@@ -162,6 +163,7 @@ def test_legacy_no_ledger_baseline_uses_skip_existing_then_second_pass_is_noop(
     m = rr.maintenance
     assert m.replaygain == "ok"
     assert m.replaygain_mode == "incremental"
+    assert m.replaygain_discovery == "fast"
     assert m.replaygain_total_files == 2  # hidden audio + notes.txt ignored
     assert m.replaygain_candidates == 2
     assert m.replaygain_new_files == 2
@@ -480,7 +482,12 @@ def test_changed_external_file_is_force_rescanned_and_new_files_are_grouped_firs
     (root / rel_ext).write_bytes(b"external audio v1")
     yt, rsgain, fx = make_fx()
     clock = FakeClock()
-    settings = make_settings([root])
+    # An in-place edit of an existing file does not change its directory's
+    # mtime; ``safe`` discovery stats known files every pass so the change is
+    # detected immediately.  (Fast mode only catches it when the audit is due;
+    # that behaviour has dedicated coverage in test_replaygain_discovery.py.)
+    settings = make_settings([root], env_extra={"YTM_SYNC_REPLAYGAIN_DISCOVERY": "safe"})
+    assert settings.tools.replaygain_discovery == "safe"
 
     baseline = run_sync(settings, adapters=fx.adapters(), clock=clock, run_id="rg-edit-1")
     assert baseline.exit_code == EXIT_OK, baseline.to_dict()
@@ -509,6 +516,7 @@ def test_changed_external_file_is_force_rescanned_and_new_files_are_grouped_firs
     m = rr.maintenance
     assert m.replaygain == "ok"
     assert m.replaygain_mode == "incremental"
+    assert m.replaygain_discovery == "safe"
     assert m.replaygain_total_files == 3
     assert m.replaygain_candidates == 2
     assert m.replaygain_new_files == 1
@@ -693,8 +701,14 @@ def test_readonly_plans_incremental_candidates_without_calling_rsgain_or_writing
     assert_ledger_ok(rows_baseline, root, [rel_a, rel_keep], scanned_at=clock.current)
     rsgain.reset()
 
-    ro_settings = make_settings([root], env_extra={"YTM_SYNC_READ_ONLY": "1"})
+    # ``safe`` discovery stats every known audio file, so the in-place edit of
+    # keep.opus is planned immediately even though the directory is unchanged.
+    ro_settings = make_settings(
+        [root],
+        env_extra={"YTM_SYNC_READ_ONLY": "1", "YTM_SYNC_REPLAYGAIN_DISCOVERY": "safe"},
+    )
     assert ro_settings.read_only is True
+    assert ro_settings.tools.replaygain_discovery == "safe"
 
     # ---- phase A: everything up to date -> ok, no call, no replaygain write ---
     before_a = snapshot_tree(root)
@@ -708,6 +722,7 @@ def test_readonly_plans_incremental_candidates_without_calling_rsgain_or_writing
     m_a = rr_a.maintenance
     assert m_a.replaygain == "ok"
     assert m_a.replaygain_mode == "incremental"
+    assert m_a.replaygain_discovery == "safe"
     assert m_a.replaygain_total_files == 2
     assert m_a.replaygain_candidates == 0
     assert m_a.replaygain_new_files == 0
@@ -741,6 +756,7 @@ def test_readonly_plans_incremental_candidates_without_calling_rsgain_or_writing
     m_b = rr_b.maintenance
     assert m_b.replaygain == "would_run"
     assert m_b.replaygain_mode == "incremental"
+    assert m_b.replaygain_discovery == "safe"
     assert m_b.replaygain_total_files == 3
     assert m_b.replaygain_candidates == 2
     assert m_b.replaygain_new_files == 1
@@ -855,7 +871,9 @@ def test_full_mode_sweeps_root_once_records_post_run_fingerprints_and_prunes_sta
     notes = read_ledger_note(first)
     assert "full ReplayGain sweep complete: 2 audio file(s); ledger updated (0 stale row(s) pruned)" in notes
     # Full-root Easy mode: run(root) exactly once, no explicit-file scans.
-    assert rsgain.full_calls == [full_settings.roots[0]]
+    assert [(c.root, c.skip_existing) for c in rsgain.full_calls] == [
+        (full_settings.roots[0], True)  # full (not full-force): -S keeps existing tags
+    ]
     assert rsgain.file_calls == []
     assert rsgain.invocation_count == 1
     assert yt.download_calls == [] and fx.notifier.calls == []
@@ -918,7 +936,9 @@ def test_full_mode_sweeps_root_once_records_post_run_fingerprints_and_prunes_sta
     assert m2.replaygain_error == ""
     assert "full ReplayGain sweep complete: 1 audio file(s); ledger updated (1 stale row(s) pruned)" in read_ledger_note(second)
     # Full mode always sweeps the root again, even when the ledger is current.
-    assert rsgain.full_calls == [full_settings.roots[0]]
+    assert [(c.root, c.skip_existing) for c in rsgain.full_calls] == [
+        (full_settings.roots[0], True)
+    ]
     assert rsgain.file_calls == []
     rows_second = ledger(root)
     assert list(rows_second) == [rel_a]
@@ -1273,7 +1293,9 @@ def test_cli_full_replaygain_flag_overrides_off_mode_for_one_pass(
         "replaygain=ok (full; tracked=1, candidates=1, new=1, changed=0, "
         "scanned=1, failed=0, pruned=0) integrity=ok"
     ) in out_full
-    assert [Path(p).resolve() for p in rsgain.full_calls] == [root.resolve()]
+    assert [(Path(c.root).resolve(), c.skip_existing) for c in rsgain.full_calls] == [
+        (root.resolve(), True)
+    ]
     assert rsgain.file_calls == []
     assert rsgain.invocation_count == 1
 

@@ -285,13 +285,26 @@ class FileScanCall:
         )
 
 
+@dataclass(frozen=True)
+class FullScanCall:
+    """One ``RsgainAdapter.run`` invocation (whole-root ``rsgain easy``)."""
+
+    root: Path
+    skip_existing: bool = True
+
+    def __repr__(self) -> str:
+        return f"FullScanCall(root={self.root.name!r}, skip_existing={self.skip_existing!r})"
+
+
 class FakeRsgain:
     """Fake ReplayGain adapter implementing both full-root and explicit-file modes.
 
     Records invocations separately and clearly:
 
-    * :attr:`full_calls` -- roots passed to ``run(root)`` (legacy whole-root
-      ``rsgain easy`` mode).
+    * :attr:`full_calls` -- :class:`FullScanCall` entries for every
+      ``run(root, skip_existing=...)`` invocation (whole-root ``rsgain easy``
+      mode).  ``skip_existing=True`` is legacy ``full`` (``-S``);
+      ``skip_existing=False`` is ``full-force`` (no ``-S``, tags recomputed).
     * :attr:`file_calls` -- :class:`FileScanCall` entries for every
       ``run_files(root, files, skip_existing=...)`` invocation, with both the
       original ``files`` and root-relative POSIX ``relative_paths``.
@@ -328,7 +341,7 @@ class FakeRsgain:
         transient_failures: Sequence[BaseException | None] | None = None,
         mutate_files: bool = False,
     ) -> None:
-        self.full_calls: list[Path] = []
+        self.full_calls: list[FullScanCall] = []
         self.file_calls: list[FileScanCall] = []
         self.full_failures: list[BaseException | None] = list(failures or [])
         self.fail_files: set[str] = set(fail_files or ())
@@ -355,11 +368,18 @@ class FakeRsgain:
         return [path for call in self.file_calls for path in call.files]
 
     @property
+    def full_roots(self) -> list[Path]:
+        """Roots passed to full-root ``run`` calls, in order."""
+
+        return [call.root for call in self.full_calls]
+
+    @property
     def all_calls(self) -> list[dict[str, Any]]:
         """Chronological-ish summary: full calls first, then file calls."""
 
         entries: list[dict[str, Any]] = [
-            {"kind": "full", "root": root} for root in self.full_calls
+            {"kind": "full", "root": call.root, "skip_existing": call.skip_existing}
+            for call in self.full_calls
         ]
         entries.extend(
             {
@@ -405,20 +425,20 @@ class FakeRsgain:
         os.utime(target, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
         self._tagged_real.add(key)
 
-    def _tag_tree(self, root: Path) -> None:
+    def _tag_tree(self, root: Path, *, skip_existing: bool = True) -> None:
         from ytm_sync.services.maintenance import discover_audio_files
 
         for fp in discover_audio_files(Path(root)):
-            self._tag_file(fp.path, skip_existing=True)
+            self._tag_file(fp.path, skip_existing=skip_existing)
 
     # -- adapter surface -----------------------------------------------------
-    def run(self, root: Path, *, read_only: bool = False) -> None:
-        """Full-root sweep (``rsgain easy``)."""
+    def run(self, root: Path, *, skip_existing: bool = True, read_only: bool = False) -> None:
+        """Full-root sweep (``rsgain easy``; ``skip_existing=False`` = full-force)."""
 
         if read_only:
             raise AssertionError("fake rsgain must never be invoked in read-only mode")
         target = Path(root)
-        self.full_calls.append(target)
+        self.full_calls.append(FullScanCall(root=target, skip_existing=bool(skip_existing)))
         if self._root_key(target) in self.fail_roots:
             raise RuntimeError(f"simulated rsgain failure for root {target.name}")
         if self.full_failures:
@@ -426,7 +446,7 @@ class FakeRsgain:
             if failure is not None:
                 raise failure
         if self.mutate_files:
-            self._tag_tree(target)
+            self._tag_tree(target, skip_existing=bool(skip_existing))
         return None
 
     def run_files(
@@ -1109,6 +1129,7 @@ __all__ = [
     "FAKE_REPLAYGAIN_MARKER",
     "FAKE_TAG_MAGIC",
     "FileScanCall",
+    "FullScanCall",
     "FakeArtworkResolver",
     "FakeClock",
     "FakeEncoder",

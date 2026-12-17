@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import copy
+import json
 import os
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -13,13 +15,24 @@ from ytm_sync.adapters.state import StateStore
 from ytm_sync.errors import ReadOnlyViolation
 from ytm_sync.models import ReplaygainRecord, ReplaygainStatus
 from ytm_sync.services.maintenance import (
+    DIR_INDEX_META_KEY,
+    DISCOVERY_FAST,
+    DISCOVERY_FULL,
+    DISCOVERY_SAFE,
     MODE_FULL,
+    MODE_FULL_FORCE,
     MODE_INCREMENTAL,
     MODE_OFF,
     AudioFingerprint,
+    DirectoryIndex,
+    DirectoryIndexEntry,
     discover_audio_files,
+    discover_audio_files_indexed,
+    load_directory_index,
+    parse_directory_index,
     plan_replaygain,
     run_replaygain_maintenance,
+    serialize_directory_index,
 )
 
 UTC_NOW = datetime(2026, 3, 1, 12, 0, tzinfo=UTC)
@@ -43,6 +56,7 @@ class FakeRsgain:
 
     def __init__(self) -> None:
         self.run_calls: list[Path] = []  # full-root sweeps
+        self.full_skip_existing: list[bool] = []  # -S flag used for each full call
         self.file_calls: list[dict] = []  # explicit-file invocations
         self.calls: list[tuple] = []
         self.fail_paths: set[str] = set()
@@ -58,10 +72,17 @@ class FakeRsgain:
         new_mtime = st.st_mtime_ns + (self._touch_counter * 1_000_000_000)
         os.utime(path, ns=(st.st_atime_ns, new_mtime))
 
-    def run(self, root: Path, *, read_only: bool = False) -> None:
+    def run(
+        self,
+        root: Path,
+        *,
+        skip_existing: bool = True,
+        read_only: bool = False,
+    ) -> None:
         if read_only:
             raise ReadOnlyViolation("full ReplayGain is disabled in read-only mode")
         self.run_calls.append(Path(root))
+        self.full_skip_existing.append(bool(skip_existing))
         self.calls.append(("full", Path(root)))
         if self.full_error is not None:
             raise ReplayGainError(self.full_error)
@@ -275,7 +296,11 @@ def test_incremental_changed_or_repaired_files_are_force_rescanned_without_skip_
         # Same-size content replacement with changed mtime.
         b.write_bytes(b"replaced-b")
         os.utime(b, ns=(st.st_atime_ns, b.stat().st_mtime_ns + 8_000_000_000))
-        result = run_replaygain_maintenance(root, store, adapter, now=UTC_NOW)
+        # In-place edits do not change the directory mtime, so the default fast
+        # discovery defers them to the audit; safe mode stats known files now.
+        result = run_replaygain_maintenance(
+            root, store, adapter, now=UTC_NOW, discovery=DISCOVERY_SAFE
+        )
         assert result.status == "ok"
         assert result.new_files == 0
         assert result.changed_files == 2
@@ -561,3 +586,537 @@ def test_missing_adapter_fails_write_but_read_only_can_plan(tmp_path: Path) -> N
         planned = run_replaygain_maintenance(root, ro, None, read_only=True, now=UTC_NOW)
         assert planned.status == "would_run"
         assert planned.candidates == 1
+
+
+# ---------------------------------------------------------------------------
+# Directory-mtime discovery index
+# ---------------------------------------------------------------------------
+
+
+def _dir_mtime(path: Path) -> int:
+    return path.stat().st_mtime_ns
+
+
+def _restore_dir_mtime(path: Path, mtime_ns: int) -> None:
+    info = path.stat()
+    os.utime(path, ns=(info.st_atime_ns, mtime_ns))
+
+
+def test_directory_index_serialization_roundtrip_and_validation(tmp_path: Path) -> None:
+    root = tmp_path / "lib"
+    make_audio(root / "Artist" / "Album" / "a.opus")
+    make_audio(root / "Artist" / "Album" / "b.flac")
+    make_audio(root / "root.mp3")
+    discovery = discover_audio_files_indexed(
+        root, None, now=UTC_NOW, force_full=True, discovery=DISCOVERY_FAST
+    )
+    assert discovery.index is not None
+    assert discovery.full_scan is True
+    assert discovery.files_statted == 3
+    assert discovery.dirs_scanned == 3  # root, Artist, Artist/Album
+    raw = serialize_directory_index(discovery.index)
+    restored = parse_directory_index(raw)
+    assert restored is not None
+    assert dict(restored.dirs) == dict(discovery.index.dirs)
+    assert restored.last_verified_at == UTC_NOW
+    assert set(restored.dirs) == {"", "Artist", "Artist/Album"}
+    assert restored.dirs[""].files == (("root.mp3", 15, 1_767_225_601_000_000_000),)
+    assert restored.dirs[""].children == ("Artist",)
+    assert restored.dirs["Artist"].children == ("Artist/Album",)
+
+    payload = json.loads(raw)
+    assert parse_directory_index(None) is None
+    assert parse_directory_index("") is None
+    assert parse_directory_index("{not json") is None
+    assert parse_directory_index("[]") is None
+    bad = copy.deepcopy(payload)
+    bad["version"] = 99
+    assert parse_directory_index(json.dumps(bad)) is None
+    bad = copy.deepcopy(payload)
+    bad["extensions"] = [".opus"]
+    assert parse_directory_index(json.dumps(bad)) is None
+    bad = copy.deepcopy(payload)
+    bad["last_verified_at"] = "not-a-date"
+    assert parse_directory_index(json.dumps(bad)) is None
+    bad = copy.deepcopy(payload)
+    del bad["dirs"][""]
+    assert parse_directory_index(json.dumps(bad)) is None
+    # Path traversal / absolute / backslash / wrong-parent entries are rejected.
+    for bad_file in ("../escape.opus", "/abs.opus", "Artist\\Album\\a.opus", "Other/a.opus"):
+        bad = copy.deepcopy(payload)
+        bad["dirs"]["Artist/Album"]["files"][0][0] = bad_file
+        assert parse_directory_index(json.dumps(bad)) is None, bad_file
+    bad = copy.deepcopy(payload)
+    bad["dirs"]["Artist"]["children"] = ["Artist/Album/Deep"]
+    assert parse_directory_index(json.dumps(bad)) is None
+    for key, value in (("mtime_ns", -1), ("mtime_ns", "5"), ("mtime_ns", True)):
+        bad = copy.deepcopy(payload)
+        bad["dirs"][""][key] = value
+        assert parse_directory_index(json.dumps(bad)) is None
+    bad = copy.deepcopy(payload)
+    bad["dirs"][""]["files"][0][1] = -5
+    assert parse_directory_index(json.dumps(bad)) is None
+    bad = copy.deepcopy(payload)
+    bad["dirs"][""]["files"][0][0] = "root.txt"  # not an RG extension
+    assert parse_directory_index(json.dumps(bad)) is None
+
+
+def test_fast_discovery_steady_state_stats_zero_files_and_new_external_file_is_immediate(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "lib"
+    make_audio(root / "Artist" / "Album" / "a.opus")
+    adapter = FakeRsgain()
+    with _store(root) as store:
+        first = run_replaygain_maintenance(root, store, adapter, now=UTC_NOW)
+        assert first.status == "ok"
+        assert first.discovery == DISCOVERY_FAST
+        assert first.dirs_scanned == 3  # root, Artist, Artist/Album
+        assert first.dirs_cached == 0
+        assert first.files_statted == 1
+        assert load_directory_index(store) is not None
+        adapter.calls.clear()
+        adapter.file_calls.clear()
+
+        # Steady state: every directory is cached; no audio file is statted.
+        second = run_replaygain_maintenance(
+            root, store, adapter, now=UTC_NOW + timedelta(minutes=1)
+        )
+        assert second.status == "ok"
+        assert second.candidates == 0
+        assert second.up_to_date == 1
+        assert second.dirs_scanned == 0
+        assert second.dirs_cached == 3
+        assert second.files_statted == 0
+        assert adapter.calls == []
+
+        # A new external file in an existing album directory changes only that
+        # directory's mtime, so it is discovered immediately without an audit.
+        new_path = make_audio(root / "Artist" / "Album" / "External New.mp3")
+        third = run_replaygain_maintenance(
+            root, store, adapter, now=UTC_NOW + timedelta(minutes=2)
+        )
+        assert third.status == "ok"
+        assert third.discovery == DISCOVERY_FAST
+        assert third.total_files == 2
+        assert third.candidates == 1
+        assert third.new_files == 1
+        assert third.changed_files == 0
+        assert third.up_to_date == 1
+        assert third.dirs_scanned == 1  # only Artist/Album rescanned
+        assert third.dirs_cached == 2  # root + Artist still cached
+        assert third.files_statted == 2  # both files in the changed directory
+        assert len(adapter.file_calls) == 1
+        assert _names(adapter.file_calls[0]) == ["External New.mp3"]
+        assert adapter.file_calls[0]["files"] == [new_path]
+        assert adapter.file_calls[0]["skip_existing"] is True
+        # The index now carries post-scan facts for the new file, so the next
+        # pass is a zero-stat zero-call steady state again.
+        fourth = run_replaygain_maintenance(
+            root, store, adapter, now=UTC_NOW + timedelta(minutes=3)
+        )
+        assert fourth.files_statted == 0
+        assert fourth.candidates == 0
+        assert len(adapter.file_calls) == 1
+
+
+def test_fast_defers_in_place_edit_until_audit_and_audit_catches_it(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "lib"
+    a = make_audio(root / "Artist" / "Album" / "a.opus", b"original-a")
+    b = make_audio(root / "Artist" / "Album" / "b.flac", b"original-b")
+    album_dir = root / "Artist" / "Album"
+    adapter = FakeRsgain()
+    with _store(root) as store:
+        assert run_replaygain_maintenance(root, store, adapter, now=UTC_NOW).status == "ok"
+        adapter.file_calls.clear()
+        original_dir_mtime = _dir_mtime(album_dir)
+
+        # In-place content change with changed size + mtime, but the directory
+        # entry set is unchanged.  Restore the dir mtime so the test is
+        # independent of filesystem-specific directory timestamp behaviour.
+        a.write_bytes(b"original-a plus an in-place edit")
+        st = a.stat()
+        os.utime(a, ns=(st.st_atime_ns, st.st_mtime_ns + 6_000_000_000))
+        _restore_dir_mtime(album_dir, original_dir_mtime)
+
+        before_audit = run_replaygain_maintenance(
+            root, store, adapter, now=UTC_NOW + timedelta(hours=1)
+        )
+        assert before_audit.status == "ok"
+        assert before_audit.candidates == 0
+        assert before_audit.up_to_date == 2
+        assert before_audit.files_statted == 0
+        assert before_audit.dirs_cached == 3
+        assert adapter.file_calls == []  # fast trusts cached fingerprints
+
+        # At the 24h audit boundary every directory is rescanned and statted;
+        # the modified file is detected, force-rescanned without -S, and only
+        # that file is passed to rsgain.
+        audit_now = UTC_NOW + timedelta(hours=24)
+        audit = run_replaygain_maintenance(root, store, adapter, now=audit_now)
+        assert audit.status == "ok"
+        assert audit.candidates == 1
+        assert audit.new_files == 0
+        assert audit.changed_files == 1
+        assert audit.up_to_date == 1
+        assert audit.processed == 1
+        assert audit.dirs_scanned == 3
+        assert audit.dirs_cached == 0
+        assert audit.files_statted == 2
+        assert len(adapter.file_calls) == 1
+        assert _names(adapter.file_calls[0]) == ["a.opus"]
+        assert adapter.file_calls[0]["skip_existing"] is False
+        restored = load_directory_index(store)
+        assert restored is not None
+        assert restored.last_verified_at == audit_now
+
+        # The audit refreshed the index with post-scan facts: fast is a no-op
+        # again (until the next audit window).
+        after_audit = run_replaygain_maintenance(
+            root, store, adapter, now=audit_now + timedelta(minutes=5)
+        )
+        assert after_audit.candidates == 0
+        assert after_audit.files_statted == 0
+        assert after_audit.dirs_cached == 3
+        assert len(adapter.file_calls) == 1
+
+
+def test_fast_audit_hours_zero_never_audits_but_full_force_still_does(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "lib"
+    a = make_audio(root / "Artist" / "Album" / "a.opus", b"original")
+    album_dir = root / "Artist" / "Album"
+    adapter = FakeRsgain()
+    adapter.full_touch = [a]
+    with _store(root) as store:
+        assert run_replaygain_maintenance(
+            root, store, adapter, now=UTC_NOW, audit_hours=0.0
+        ).status == "ok"
+        adapter.file_calls.clear()
+        dir_mtime = _dir_mtime(album_dir)
+        a.write_bytes(b"changed while audit disabled")
+        os.utime(a, ns=(a.stat().st_atime_ns, a.stat().st_mtime_ns + 1_000_000_000))
+        _restore_dir_mtime(album_dir, dir_mtime)
+        # Years later: audit_hours=0 means the index is trusted indefinitely.
+        late = run_replaygain_maintenance(
+            root,
+            store,
+            adapter,
+            now=UTC_NOW + timedelta(days=365),
+            audit_hours=0.0,
+        )
+        assert late.candidates == 0
+        assert adapter.file_calls == []
+        # Explicit full-force ignores the index and recomputes everything.
+        forced = run_replaygain_maintenance(
+            root,
+            store,
+            adapter,
+            mode=MODE_FULL_FORCE,
+            now=UTC_NOW + timedelta(days=365, minutes=1),
+            audit_hours=0.0,
+        )
+        assert forced.status == "ok"
+        assert adapter.run_calls == [root]
+        assert adapter.full_skip_existing == [False]
+        assert adapter.file_calls == []
+        assert forced.processed == 1
+
+
+def test_fast_hint_path_forces_parent_directory_rescan_when_dir_mtime_is_stale(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "lib"
+    make_audio(root / "Artist" / "Album" / "a.opus")
+    album_dir = root / "Artist" / "Album"
+    adapter = FakeRsgain()
+    with _store(root) as store:
+        assert run_replaygain_maintenance(root, store, adapter, now=UTC_NOW).status == "ok"
+        adapter.file_calls.clear()
+        dir_mtime = _dir_mtime(album_dir)
+        new_rel = "Artist/Album/Just Downloaded.opus"
+        make_audio(root / new_rel)
+        _restore_dir_mtime(album_dir, dir_mtime)  # simulate lagging dir mtime
+
+        # Without a hint, fast discovery trusts the stale dir mtime and misses it.
+        missed = run_replaygain_maintenance(
+            root, store, adapter, now=UTC_NOW + timedelta(minutes=1)
+        )
+        assert missed.total_files == 1
+        assert missed.candidates == 0
+        assert adapter.file_calls == []
+
+        # Sync passes just-published paths as hints: the parent dir is forced
+        # open and the new file is found/scanned regardless of its mtime.
+        hinted = run_replaygain_maintenance(
+            root,
+            store,
+            adapter,
+            now=UTC_NOW + timedelta(minutes=2),
+            hint_paths=[new_rel],
+        )
+        assert hinted.total_files == 2
+        assert hinted.candidates == 1
+        assert hinted.new_files == 1
+        assert hinted.up_to_date == 1
+        assert len(adapter.file_calls) == 1
+        assert _names(adapter.file_calls[0]) == ["Just Downloaded.opus"]
+        assert adapter.file_calls[0]["skip_existing"] is True
+        # Index now includes the hinted file and records post-scan facts.
+        rows = {r.relative_path: r for r in store.list_replaygain_files()}
+        assert set(rows) == {"Artist/Album/a.opus", new_rel}
+        assert rows[new_rel].mtime_ns == (root / new_rel).stat().st_mtime_ns
+
+
+def test_safe_discovery_stats_known_files_and_catches_in_place_edits_without_audit(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "lib"
+    make_audio(root / "Artist" / "Album" / "a.opus", b"original-a")
+    b = make_audio(root / "Artist" / "Album" / "b.flac", b"original-b")
+    album_dir = root / "Artist" / "Album"
+    adapter = FakeRsgain()
+    with _store(root) as store:
+        first = run_replaygain_maintenance(
+            root, store, adapter, now=UTC_NOW, discovery=DISCOVERY_SAFE
+        )
+        assert first.status == "ok"
+        assert first.discovery == DISCOVERY_SAFE
+        assert first.files_statted == 2
+        adapter.file_calls.clear()
+        original_dir_mtime = _dir_mtime(album_dir)
+
+        # Steady state in safe mode still stats every known audio file.
+        steady = run_replaygain_maintenance(
+            root, store, adapter, now=UTC_NOW + timedelta(hours=1), discovery=DISCOVERY_SAFE
+        )
+        assert steady.candidates == 0
+        assert steady.files_statted == 2
+        assert steady.dirs_cached == 3
+        assert steady.dirs_scanned == 0
+        assert adapter.file_calls == []
+        # Safe-mode verification refreshes the audit timestamp.
+        index = load_directory_index(store)
+        assert index is not None and index.last_verified_at == UTC_NOW + timedelta(hours=1)
+
+        # In-place edit within an unchanged directory is caught immediately.
+        b.write_bytes(b"original-b now changed in place")
+        os.utime(b, ns=(b.stat().st_atime_ns, b.stat().st_mtime_ns + 3_000_000_000))
+        _restore_dir_mtime(album_dir, original_dir_mtime)
+        changed = run_replaygain_maintenance(
+            root, store, adapter, now=UTC_NOW + timedelta(hours=2), discovery=DISCOVERY_SAFE
+        )
+        assert changed.status == "ok"
+        assert changed.candidates == 1
+        assert changed.changed_files == 1
+        assert changed.new_files == 0
+        assert changed.up_to_date == 1
+        assert changed.files_statted == 2  # discovery statted both known files
+        assert len(adapter.file_calls) == 1
+        assert _names(adapter.file_calls[0]) == ["b.flac"]
+        assert adapter.file_calls[0]["skip_existing"] is False
+
+
+def test_full_discovery_mode_ignores_and_clears_index_and_detects_in_place_edits(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "lib"
+    a = make_audio(root / "Artist" / "Album" / "a.opus", b"original-a")
+    make_audio(root / "Artist" / "Album" / "b.flac", b"original-b")
+    album_dir = root / "Artist" / "Album"
+    adapter = FakeRsgain()
+    with _store(root) as store:
+        # First a fast baseline creates an index.
+        assert run_replaygain_maintenance(root, store, adapter, now=UTC_NOW).status == "ok"
+        assert load_directory_index(store) is not None
+        adapter.file_calls.clear()
+        dir_mtime = _dir_mtime(album_dir)
+        a.write_bytes(b"in-place change while in full discovery mode")
+        os.utime(a, ns=(a.stat().st_atime_ns, a.stat().st_mtime_ns + 4_000_000_000))
+        _restore_dir_mtime(album_dir, dir_mtime)
+
+        full = run_replaygain_maintenance(
+            root, store, adapter, now=UTC_NOW + timedelta(minutes=1), discovery=DISCOVERY_FULL
+        )
+        assert full.status == "ok"
+        assert full.discovery == DISCOVERY_FULL
+        assert full.candidates == 1
+        assert full.changed_files == 1
+        assert full.dirs_scanned == 3
+        assert full.dirs_cached == 0
+        assert full.files_statted == 2
+        assert len(adapter.file_calls) == 1
+        assert _names(adapter.file_calls[0]) == ["a.opus"]
+        assert adapter.file_calls[0]["skip_existing"] is False
+        # The old fast index was cleared, so switching back rebuilds it.
+        assert load_directory_index(store) is None
+
+        adapter.file_calls.clear()
+        back_to_fast = run_replaygain_maintenance(
+            root, store, adapter, now=UTC_NOW + timedelta(minutes=2), discovery=DISCOVERY_FAST
+        )
+        assert back_to_fast.status == "ok"
+        assert back_to_fast.discovery == DISCOVERY_FAST
+        assert back_to_fast.dirs_scanned == 3
+        assert back_to_fast.files_statted == 2
+        assert back_to_fast.candidates == 0
+        assert adapter.file_calls == []
+        assert load_directory_index(store) is not None
+
+
+def test_corrupt_or_missing_index_falls_back_to_full_scan_and_is_repaired(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "lib"
+    make_audio(root / "Artist" / "Album" / "a.opus")
+    adapter = FakeRsgain()
+    with _store(root) as store:
+        assert run_replaygain_maintenance(root, store, adapter, now=UTC_NOW).status == "ok"
+        adapter.file_calls.clear()
+        # Corrupt the persisted index directly.
+        store.set_meta(DIR_INDEX_META_KEY, "{broken", now=UTC_NOW)
+        assert load_directory_index(store) is None
+        repaired = run_replaygain_maintenance(
+            root, store, adapter, now=UTC_NOW + timedelta(minutes=1)
+        )
+        assert repaired.status == "ok"
+        assert repaired.dirs_scanned == 3
+        assert repaired.files_statted == 1
+        assert repaired.candidates == 0
+        assert adapter.file_calls == []
+        index = load_directory_index(store)
+        assert index is not None
+        assert set(index.dirs) == {"", "Artist", "Artist/Album"}
+        # A valid index whose extension set is stale is also rebuilt.
+        raw = store.get_meta(DIR_INDEX_META_KEY)
+        assert raw is not None
+        payload = json.loads(raw)
+        payload["extensions"] = [".opus"]
+        store.set_meta(DIR_INDEX_META_KEY, json.dumps(payload), now=UTC_NOW)
+        stale_ext = run_replaygain_maintenance(
+            root, store, adapter, now=UTC_NOW + timedelta(minutes=2)
+        )
+        assert stale_ext.dirs_scanned == 3
+        assert stale_ext.files_statted == 1
+        assert stale_ext.candidates == 0
+        assert adapter.file_calls == []
+
+
+# ---------------------------------------------------------------------------
+# Full-force mode
+# ---------------------------------------------------------------------------
+
+
+def test_full_force_runs_easy_without_skip_existing_and_refreshes_ledger(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "lib"
+    a = make_audio(root / "a.opus")
+    b = make_audio(root / "b.flac")
+    adapter = FakeRsgain()
+    adapter.full_touch = [a, b]
+    with _store(root) as store:
+        # Seed an existing ledger that looks current; full-force must ignore it.
+        store.update_replaygain_files(
+            [ReplaygainRecord("a.opus", a.stat().st_size, a.stat().st_mtime_ns)],
+            now=UTC_NOW,
+        )
+        result = run_replaygain_maintenance(
+            root, store, adapter, mode=MODE_FULL_FORCE, now=UTC_NOW
+        )
+        assert result.status == "ok"
+        assert result.mode == MODE_FULL_FORCE
+        assert result.candidates == 2
+        assert result.processed == 2
+        assert result.total_files == 2
+        assert adapter.run_calls == [root]
+        assert adapter.full_skip_existing == [False]  # no -S: force rewrite
+        assert adapter.file_calls == []
+        ledger = {r.relative_path: r for r in store.list_replaygain_files()}
+        assert set(ledger) == {"a.opus", "b.flac"}
+        for rel in ("a.opus", "b.flac"):
+            assert ledger[rel].status == "ok"
+            assert ledger[rel].mtime_ns == (root / rel).stat().st_mtime_ns
+        # Following incremental pass is a zero-call no-op: the fast index was
+        # refreshed with post-run facts even though full-force walked everything.
+        adapter.file_calls.clear()
+        after = run_replaygain_maintenance(
+            root, store, adapter, now=UTC_NOW + timedelta(minutes=1)
+        )
+        assert after.status == "ok"
+        assert after.candidates == 0
+        assert after.files_statted == 0
+        assert adapter.run_calls == [root]
+        assert adapter.file_calls == []
+
+
+def test_full_mode_still_uses_skip_existing_true(tmp_path: Path) -> None:
+    root = tmp_path / "lib"
+    a = make_audio(root / "a.opus")
+    adapter = FakeRsgain()
+    adapter.full_touch = [a]
+    with _store(root) as store:
+        result = run_replaygain_maintenance(
+            root, store, adapter, mode=MODE_FULL, now=UTC_NOW
+        )
+        assert result.status == "ok"
+        assert result.mode == MODE_FULL
+        assert adapter.run_calls == [root]
+        assert adapter.full_skip_existing == [True]
+
+
+def test_full_force_failure_leaves_ledger_unchanged_and_retry_succeeds(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "lib"
+    make_audio(root / "a.opus")
+    adapter = FakeRsgain()
+    adapter.full_error = "rsgain exited with code 1: cannot rewrite tags"
+    with _store(root) as store:
+        failed = run_replaygain_maintenance(
+            root, store, adapter, mode=MODE_FULL_FORCE, now=UTC_NOW
+        )
+        assert failed.status == "failed"
+        assert failed.mode == MODE_FULL_FORCE
+        assert failed.candidates == 1
+        assert "cannot rewrite tags" in failed.error
+        assert adapter.full_skip_existing == [False]
+        assert store.list_replaygain_files() == []
+        assert "full ReplayGain sweep failed; the ReplayGain ledger was left unchanged for retry" in failed.notes
+        adapter.full_error = None
+        adapter.full_touch = [root / "a.opus"]
+        retry = run_replaygain_maintenance(
+            root, store, adapter,
+            mode=MODE_FULL_FORCE,
+            now=UTC_NOW + timedelta(minutes=1),
+        )
+        assert retry.status == "ok"
+        assert [r.relative_path for r in store.list_replaygain_files()] == ["a.opus"]
+
+
+def test_read_only_full_force_plans_without_calls_or_state_writes(tmp_path: Path) -> None:
+    root = tmp_path / "lib"
+    make_audio(root / "a.opus")
+    make_audio(root / "b.flac")
+    adapter = FakeRsgain()
+    with StateStore.open(root, read_only=True, clock=_clock) as ro:
+        result = run_replaygain_maintenance(
+            root,
+            ro,
+            adapter,
+            mode=MODE_FULL_FORCE,
+            read_only=True,
+            now=UTC_NOW,
+        )
+        assert result.status == "would_run"
+        assert result.mode == MODE_FULL_FORCE
+        assert result.candidates == 2
+        assert result.total_files == 2
+        assert "would force-recompute ReplayGain for 2 audio file(s)" in " ".join(result.notes)
+        assert "existing tags rewritten" in " ".join(result.notes)
+        assert adapter.calls == []
+        assert ro.list_replaygain_files() == []
+    assert not (root / ".ytm-sync").exists()

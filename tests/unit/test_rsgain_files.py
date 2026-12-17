@@ -126,3 +126,62 @@ def test_run_files_timeout_and_runner_exception_are_wrapped(tmp_path: Path) -> N
         RsgainAdapter(runner=RecordingRunner(error=RuntimeError("runner exploded"))).run_files(
             tmp_path, [tmp_path / "a.opus"]
         )
+
+
+# ---------------------------------------------------------------------------
+# Full-root Easy mode: full (-S) vs full-force (no -S)
+# ---------------------------------------------------------------------------
+
+
+def test_full_command_skip_existing_controls_dash_s(tmp_path: Path) -> None:
+    root = tmp_path / "library"
+    adapter = RsgainAdapter("/opt/rsgain")
+    assert adapter.command(root) == ["/opt/rsgain", "easy", "-p", "no_album", "-S", str(root)]
+    assert adapter.command(root, skip_existing=True) == [
+        "/opt/rsgain",
+        "easy",
+        "-p",
+        "no_album",
+        "-S",
+        str(root),
+    ]
+    # full-force: no -S, so already-tagged files are recomputed/rewritten.
+    assert adapter.command(root, skip_existing=False) == [
+        "/opt/rsgain",
+        "easy",
+        "-p",
+        "no_album",
+        str(root),
+    ]
+
+
+def test_run_skip_existing_false_uses_exact_force_argv(tmp_path: Path) -> None:
+    root = tmp_path / "library"
+    runner = RecordingRunner()
+    adapter = RsgainAdapter(runner=runner, timeout=33.0)
+    assert adapter.run(root, skip_existing=False) is None
+    assert len(runner.calls) == 1
+    command, kwargs = runner.calls[0]
+    assert command == ["rsgain", "easy", "-p", "no_album", str(root)]
+    assert "-S" not in command
+    assert kwargs["timeout"] == 33.0
+    assert kwargs["check"] is False and kwargs["shell"] is False
+    assert kwargs["capture_output"] is True and kwargs["text"] is True
+
+
+def test_run_skip_existing_false_still_honours_read_only_guard(tmp_path: Path) -> None:
+    runner = RecordingRunner(error=AssertionError("runner must not be called in read-only mode"))
+    adapter = RsgainAdapter(runner=runner)
+    with pytest.raises(ReadOnlyViolation):
+        adapter.run(tmp_path, skip_existing=False, read_only=True)
+    assert runner.calls == []
+
+
+def test_run_skip_existing_false_failure_reports_exit_and_stderr(tmp_path: Path) -> None:
+    runner = RecordingRunner(returncode=1, stderr="ERROR: cannot rewrite tags")
+    adapter = RsgainAdapter(runner=runner)
+    with pytest.raises(ReplayGainError) as excinfo:
+        adapter.run(tmp_path, skip_existing=False)
+    message = str(excinfo.value)
+    assert "exited with code 1" in message
+    assert "cannot rewrite tags" in message

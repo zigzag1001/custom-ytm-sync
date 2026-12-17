@@ -1327,12 +1327,24 @@ def _process_root_locked(
         result.errors.append(_redact(settings, f"playlist generation failed: {exc}"))
 
     # ---- maintenance: ReplayGain + integrity + post validation -------------
+    # Files published/recovered in this pass are always ReplayGain candidates,
+    # even if a directory-mtime index would otherwise reuse a stale directory
+    # snapshot (e.g. a network mount with lagging directory mtimes).
+    replaygain_hints = [
+        outcome.relative_path
+        for outcome in result.outcomes
+        if outcome.outcome in (OutcomeKind.SAVED, OutcomeKind.RECOVERED)
+        and outcome.relative_path
+    ]
     try:
         rg_result = maintenance_service.run_replaygain_maintenance(
             root,
             store,
             adapters.rsgain,
             mode=settings.tools.replaygain_mode,
+            discovery=settings.tools.replaygain_discovery,
+            audit_hours=settings.tools.replaygain_audit_hours,
+            hint_paths=replaygain_hints,
             read_only=read_only,
             now=clock(),
             batch_size=settings.tools.replaygain_batch_size,
@@ -1356,6 +1368,10 @@ def _process_root_locked(
         result.maintenance.replaygain_processed = rg_result.processed
         result.maintenance.replaygain_failed_files = rg_result.failed_files
         result.maintenance.replaygain_pruned = rg_result.pruned
+        result.maintenance.replaygain_discovery = rg_result.discovery
+        result.maintenance.replaygain_dirs_scanned = rg_result.dirs_scanned
+        result.maintenance.replaygain_dirs_cached = rg_result.dirs_cached
+        result.maintenance.replaygain_files_statted = rg_result.files_statted
         result.maintenance.replaygain_error = rg_result.error
         result.maintenance.notes.extend(rg_result.notes)
         if rg_result.status == "failed":
@@ -1365,6 +1381,11 @@ def _process_root_locked(
                 detail = (
                     f"{settings.tools.rsgain} easy -p no_album -S <root> "
                     f"(full sweep; {rg_result.total_files} audio file(s))"
+                )
+            elif rg_result.mode == maintenance_service.MODE_FULL_FORCE:
+                detail = (
+                    f"{settings.tools.rsgain} easy -p no_album <root> "
+                    f"(force recompute; {rg_result.total_files} audio file(s))"
                 )
             else:
                 detail = (
