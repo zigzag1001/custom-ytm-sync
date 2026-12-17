@@ -796,6 +796,28 @@ def run_replaygain_maintenance(
         dirs_cached=dir_disc.dirs_cached,
         files_statted=dir_disc.files_statted,
     )
+    logger.info(
+        "ReplayGain plan %s: mode=%s discovery=%s files=%d new=%d changed=%d up_to_date=%d stale=%d "
+        "[dirs_scanned=%d, dirs_cached=%d, files_statted=%d]%s",
+        root,
+        normalized_mode,
+        effective_discovery,
+        total,
+        len(plan.new_files),
+        len(plan.changed_files),
+        len(plan.up_to_date),
+        len(plan.stale_ledger_paths),
+        dir_disc.dirs_scanned,
+        dir_disc.dirs_cached,
+        dir_disc.files_statted,
+        " [read-only]" if read_only else "",
+    )
+    for fp in plan.candidates:
+        logger.debug(
+            "ReplayGain candidate: %s (%s)",
+            fp.relative_path,
+            "changed" if fp in plan.changed_files else "new",
+        )
 
     def _finish(
         result: ReplayGainResult,
@@ -828,6 +850,7 @@ def run_replaygain_maintenance(
         return result
 
     if normalized_mode == MODE_OFF:
+        logger.info("ReplayGain disabled by configuration (mode=off) for %s", root)
         return ReplayGainResult(
             mode=normalized_mode,
             status="disabled",
@@ -838,6 +861,7 @@ def run_replaygain_maintenance(
 
     # ---- read-only planning -------------------------------------------------
     if read_only:
+        logger.info("ReplayGain read-only: planning only; rsgain will not be invoked")
         if normalized_mode in (MODE_FULL, MODE_FULL_FORCE):
             if total == 0:
                 return ReplayGainResult(
@@ -896,6 +920,7 @@ def run_replaygain_maintenance(
 
     # ---- write mode ---------------------------------------------------------
     if adapter is None:
+        logger.error("ReplayGain failed for %s: rsgain adapter is not configured", root)
         return _finish(
             ReplayGainResult(
                 mode=normalized_mode,
@@ -925,6 +950,12 @@ def run_replaygain_maintenance(
                 facts={},
             )
         try:
+            logger.info(
+                "ReplayGain full sweep%s for %s over %d audio file(s) ...",
+                " (force recompute, no -S)" if force_recompute else " (-S: skip existing tags)",
+                root,
+                total,
+            )
             if force_recompute:
                 adapter.run(root, skip_existing=False)
             else:
@@ -933,6 +964,7 @@ def run_replaygain_maintenance(
             raise
         except Exception as exc:
             message = safe(str(exc))
+            logger.error("ReplayGain full sweep failed for %s: %s", root, message)
             # Reflect the filesystem as it actually is after the partial run so
             # the index never points at pre-run fingerprints for rewritten files.
             facts_after, removed_after = _collect_post_facts(files)
@@ -966,6 +998,12 @@ def run_replaygain_maintenance(
         ]
         stale = tuple(sorted(set(plan.stale_ledger_paths) | set(removed)))
         store.update_replaygain_files(records, delete_paths=stale, now=now)
+        logger.info(
+            "ReplayGain full sweep complete for %s: %d file(s) recorded ok, %d stale row(s) pruned",
+            root,
+            len(records),
+            len(stale),
+        )
         return _finish(
             ReplayGainResult(
                 mode=normalized_mode,
@@ -1017,6 +1055,16 @@ def run_replaygain_maintenance(
     )
     for group, skip_existing in groups:
         for batch in _chunks(group, batch_size):
+            logger.info(
+                "ReplayGain scanning %d %s file(s) with rsgain custom%s ...",
+                len(batch),
+                "new" if skip_existing else "changed/failed",
+                " (-S: skip files already carrying ReplayGain)" if skip_existing else " (force rescan, no -S)",
+            )
+            logger.debug(
+                "ReplayGain batch: %s",
+                ", ".join(fp.relative_path for fp in batch),
+            )
             batch_error: str | None = None
             try:
                 adapter.run_files(
@@ -1030,6 +1078,7 @@ def run_replaygain_maintenance(
                 batch_error = safe(str(exc))
 
             if batch_error is None:
+                logger.debug("ReplayGain batch succeeded: %d file(s)", len(batch))
                 for fp in batch:
                     records_by_path[fp.relative_path] = _post_scan_record(
                         fp, status=ReplaygainStatus.OK, now=now
@@ -1037,6 +1086,7 @@ def run_replaygain_maintenance(
                 continue
 
             if _is_fatal_launch_error(batch_error):
+                logger.error("ReplayGain launch failed for %s: %s", root, batch_error)
                 # Missing/unexecutable rsgain (or runner failure): retrying each
                 # file would fail identically; record the batch failure once.
                 for fp in batch:
@@ -1067,6 +1117,9 @@ def run_replaygain_maintenance(
                     raise
                 except Exception as exc:
                     message = safe(str(exc))
+                    logger.warning(
+                        "ReplayGain failed for %s: %s", fp.relative_path, message
+                    )
                     records_by_path[fp.relative_path] = _post_scan_record(
                         fp,
                         status=ReplaygainStatus.FAILED,
@@ -1075,6 +1128,7 @@ def run_replaygain_maintenance(
                     )
                     errors.append(f"{fp.relative_path}: {message}")
                 else:
+                    logger.debug("ReplayGain single-file retry succeeded: %s", fp.relative_path)
                     records_by_path[fp.relative_path] = _post_scan_record(
                         fp, status=ReplaygainStatus.OK, now=now
                     )
@@ -1092,6 +1146,7 @@ def run_replaygain_maintenance(
     notes: list[str] = []
     error_text = ""
     if errors:
+        logger.warning("ReplayGain finished with failures for %s: %s", root, error_text)
         summary = "; ".join(errors[:3])
         if len(errors) > 3:
             summary += f"; … and {len(errors) - 3} more"
@@ -1101,6 +1156,14 @@ def run_replaygain_maintenance(
             "failed files stay in the ledger and are retried next sync"
         )
     else:
+        logger.info(
+            "ReplayGain incremental complete for %s: scanned %d file(s) (%d new, %d changed); %d already up to date",
+            root,
+            processed,
+            len(plan.new_files),
+            len(plan.changed_files),
+            len(plan.up_to_date),
+        )
         notes.append(
             f"ReplayGain incremental: scanned {processed} file(s) "
             f"({len(plan.new_files)} new, {len(plan.changed_files)} changed); "

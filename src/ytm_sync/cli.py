@@ -9,6 +9,9 @@ Commands:
 Global flags (accepted before or after the subcommand):
     --read-only               disable ALL file creation/modification/deletion
     --root DIR                override OUTPUT_DIRS (repeatable)
+    -v / --verbose            debug-level console logging
+    -q / --quiet              only warnings/errors and final summaries
+                              (YTM_SYNC_LOG_LEVEL sets the default: info)
 """
 
 from __future__ import annotations
@@ -55,6 +58,20 @@ def _add_common_options(parser: argparse.ArgumentParser) -> None:
         metavar="DIR",
         help="library root override (repeatable; replaces OUTPUT_DIRS)",
     )
+    parser.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="debug-level console logging (overrides YTM_SYNC_LOG_LEVEL)",
+    )
+    parser.add_argument(
+        "-q",
+        "--quiet",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="only warnings/errors and final summaries on the console",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -76,6 +93,20 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="DIR",
         help="library root override (repeatable; replaces OUTPUT_DIRS)",
+    )
+    parser.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        default=False,
+        help="debug-level console logging (overrides YTM_SYNC_LOG_LEVEL)",
+    )
+    parser.add_argument(
+        "-q",
+        "--quiet",
+        action="store_true",
+        default=False,
+        help="only warnings/errors and final summaries on the console",
     )
     sub = parser.add_subparsers(dest="command", required=True, parser_class=_Parser)
 
@@ -150,6 +181,16 @@ def _banner_read_only(stream: Any = None) -> None:
     )
 
 
+def _configure_console_logging(args: argparse.Namespace, *, stream: Any) -> None:
+    from .console import configure_console_logging
+
+    configure_console_logging(
+        verbose=bool(getattr(args, "verbose", False)),
+        quiet=bool(getattr(args, "quiet", False)),
+        stream=stream,
+    )
+
+
 def _settings_from_args(args: argparse.Namespace) -> Settings:
     load_dotenv_file()
     read_only_override = bool(getattr(args, "read_only", False))
@@ -161,6 +202,7 @@ def _settings_from_args(args: argparse.Namespace) -> Settings:
 
 def _cmd_sync(args: argparse.Namespace) -> int:
     settings = _settings_from_args(args)
+    _configure_console_logging(args, stream=sys.stdout)
     replaygain_override = ""
     if bool(getattr(args, "full_replaygain", False)):
         replaygain_override = "full"
@@ -174,6 +216,7 @@ def _cmd_sync(args: argparse.Namespace) -> int:
             tools=_replace(settings.tools, replaygain_mode=replaygain_override),
         )
     from .adapters.fs import ReadOnlyAuditGuard
+    from .console import console_progress
     from .services.reporting import render_root_summary
     from .services.sync import run_sync
 
@@ -183,7 +226,7 @@ def _cmd_sync(args: argparse.Namespace) -> int:
     try:
         result = run_sync(
             settings,
-            progress=lambda message: print(message, flush=True),
+            progress=console_progress,
         )
     finally:
         if guard is not None:
@@ -199,8 +242,10 @@ def _cmd_sync(args: argparse.Namespace) -> int:
 
 def _cmd_control(args: argparse.Namespace) -> int:
     settings = _settings_from_args(args)
+    _configure_console_logging(args, stream=sys.stdout)
     settings.navidrome.require_ready()
     from .adapters.fs import ReadOnlyAuditGuard
+    from .console import console_progress
     from .services.controls import render_control_summary, run_control
 
     if settings.read_only:
@@ -210,7 +255,7 @@ def _cmd_control(args: argparse.Namespace) -> int:
         result = run_control(
             settings,
             force_sync=bool(getattr(args, "forcesync", False)),
-            progress=lambda message: print(message, flush=True),
+            progress=console_progress,
         )
     finally:
         if guard is not None:
@@ -225,6 +270,8 @@ def _cmd_control(args: argparse.Namespace) -> int:
 
 def _cmd_inventory(args: argparse.Namespace) -> int:
     settings = _settings_from_args(args)
+    # Inventory's report owns stdout (text or --json); its logs go to stderr.
+    _configure_console_logging(args, stream=sys.stderr)
     from .adapters.fs import ReadOnlyAuditGuard
     from .services.inventory import (
         build_inventory,
@@ -245,6 +292,7 @@ def _cmd_inventory(args: argparse.Namespace) -> int:
 
 def _cmd_requeue(args: argparse.Namespace) -> int:
     settings = _settings_from_args(args)
+    _configure_console_logging(args, stream=sys.stdout)
     from .adapters.fs import ReadOnlyAuditGuard
     from .services.requeue import render_requeue_summary, run_requeue
 
@@ -267,6 +315,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
     command = args.command
+    from .console import restore_console_logging, snapshot_console_logging
+
+    previous_logging = snapshot_console_logging()
     try:
         if command == "sync":
             return _cmd_sync(args)
@@ -294,6 +345,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     except Exception as exc:  # pragma: no cover - defensive top-level guard
         _print_error(f"unexpected fatal error: {type(exc).__name__}: {exc}")
         return EXIT_CONFIG_ERROR
+    finally:
+        # In-process callers/tests get their logger configuration back; a
+        # normal CLI process exits immediately after the logs were flushed.
+        restore_console_logging(previous_logging)
 
 
 if __name__ == "__main__":  # pragma: no cover

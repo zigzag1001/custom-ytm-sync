@@ -9,6 +9,7 @@ are already present or automatically repaired).
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -22,6 +23,8 @@ from ..exit_codes import EXIT_OK, EXIT_PARTIAL_FAILURE, EXIT_READ_ONLY_REFUSED
 from ..models import ItemState, WorkKind
 from ..state_copies import mirror_cold_state
 from ..timeutil import utc_now
+
+logger = logging.getLogger("ytm_sync.requeue")
 
 
 @dataclass(slots=True)
@@ -97,6 +100,11 @@ def run_requeue(
         result.errors.append("no video ids supplied")
         return result
 
+    logger.info(
+        "Requeue job: video_ids=%s; roots=%s",
+        ", ".join(ids),
+        ", ".join(str(r) for r in settings.roots),
+    )
     any_problem = False
     for root in settings.roots:
         if not root.exists() or not root.is_dir():
@@ -114,6 +122,7 @@ def run_requeue(
             if not lock.acquire():
                 any_problem = True
                 message = "root job lock is busy (sync or control job is running)"
+                logger.warning("Root %s: %s; requeue aborted for this root", root, message)
                 result.errors.append(f"{root}: {message}")
                 for video_id in ids:
                     result.outcomes.append(
@@ -126,6 +135,7 @@ def run_requeue(
                 clock=clock,
                 state_dir=settings.state_dir,
             )
+            logger.info("Root %s: requeue state loaded from %s", root, store.db_path or "in-memory")
             for video_id in ids:
                 item = store.get_item(video_id)
                 if item is None:
@@ -135,6 +145,7 @@ def run_requeue(
                     result.outcomes.append(
                         RequeueOutcome(str(root), video_id, "not_found", message=detail)
                     )
+                    logger.warning("Requeue %s [%s]: not found (%s)", video_id, root, detail)
                     any_problem = True
                     continue
                 if item.state == ItemState.READY:
@@ -146,6 +157,9 @@ def run_requeue(
                             previous_state=str(item.state),
                             message="track is ready/present; requeue only clears tombstone, unavailable, legacy or failed state",
                         )
+                    )
+                    logger.info(
+                        "Requeue refused [%s] for %s: track is ready/present", root, video_id
                     )
                     any_problem = True
                     continue
@@ -159,6 +173,11 @@ def run_requeue(
                             message="track is missing and already scheduled for repair; requeue is not needed",
                         )
                     )
+                    logger.info(
+                        "Requeue refused [%s] for %s: track is missing (already scheduled for repair)",
+                        root,
+                        video_id,
+                    )
                     any_problem = True
                     continue
                 try:
@@ -168,6 +187,7 @@ def run_requeue(
                     raise
                 except Exception as exc:
                     any_problem = True
+                    logger.error("Requeue failed for %s [%s]: %s", video_id, root, exc)
                     result.outcomes.append(
                         RequeueOutcome(
                             str(root),
@@ -180,6 +200,7 @@ def run_requeue(
                     continue
                 if not requeued:
                     any_problem = True
+                    logger.error("Requeue failed for %s [%s]: state store refused", video_id, root)
                     result.outcomes.append(
                         RequeueOutcome(
                             str(root),
@@ -202,8 +223,16 @@ def run_requeue(
                         message=note,
                     )
                 )
+                logger.info(
+                    "Requeued %s [%s]: was %s; %s",
+                    video_id,
+                    root,
+                    item.state,
+                    note,
+                )
         except Exception as exc:
             any_problem = True
+            logger.error("Root %s: requeue failed: %s: %s", root, type(exc).__name__, exc)
             result.errors.append(f"{root}: requeue failed: {type(exc).__name__}: {exc}")
         finally:
             if store is not None:
@@ -219,9 +248,12 @@ def run_requeue(
             if not root.exists() or not root.is_dir():
                 continue
             try:
-                mirror_cold_state(root, settings.state_dir)
+                cold_path = mirror_cold_state(root, settings.state_dir)
+                if cold_path is not None:
+                    logger.info("Root %s: cold state copy updated -> %s", root, cold_path)
             except Exception as exc:
                 any_problem = True
+                logger.error("Root %s: cold state mirror failed: %s", root, exc)
                 result.errors.append(
                     settings.redact(
                         f"{root}: cold state backup failed: {type(exc).__name__}: {exc}"

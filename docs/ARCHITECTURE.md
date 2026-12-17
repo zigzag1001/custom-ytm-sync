@@ -24,6 +24,7 @@ src/ytm_sync/
     state.py           SQLite StateStore (per-root state.sqlite3; relocatable)
   state_paths.py       per-root DB/lock layout: default .ytm-sync/ or YTM_SYNC_STATE_DIR/<root-key>/
   state_copies.py      cold in-library DB mirror (online backup), bootstrap from cold, existing-DB resolution
+  console.py           CLI console logging: info/debug levels, -v/--quiet, YTM_SYNC_LOG_LEVEL, timestamped lines
     legacy.py          read-only downloaded.txt parser
     ytmusic.py         yt-dlp flat inspection + single-pass download (staging)
     audio.py           ffmpeg Opus encode, mutagen tag/read/validate
@@ -642,6 +643,27 @@ Accounting rules:
   `<artists> – <title> [<album>]  <video_id>  → <relative_path>`.  Read-only
   leaves both untouched.  Structured run JSON under `.ytm-sync/runs/` in
   read-write; stdout in read-only (`--json` optional).
+- Console logging (`console.py`): the CLI configures one timestamped handler
+  on the `ytm_sync` logger hierarchy (children propagate; `propagate=False` at
+  the root so embedding/pytest handlers are not polluted). Default level is
+  `info`: operational milestones from sync/controls/publish/maintenance/
+  requeue/inventory/state (`logger.info`; cold-copy read fallback, bootstrap
+  path, mirror path, etc.) and the existing `progress` callback
+  (routed through `console_progress`); `-v/--verbose` selects `debug`
+  (candidate lists, batch membership, encode sizes, lock/run-record paths,
+  existing adapter debug logs: yt-dlp inspection/download, rsgain commands,
+  MusicBrainz/artwork lookups, Navidrome endpoints/parameter names, ntfy
+  accept status);
+  `-q/--quiet` selects `warning`; `YTM_SYNC_LOG_LEVEL`
+  (`debug|info|warning|error|off`, aliases quiet/verbose/silent) supplies the
+  default and CLI flags override it. `--verbose`+`--quiet` is a config error.
+  `sync`/`control`/`requeue` logs go to stdout alongside summaries so
+  existing success output and stderr expectations are unchanged; `inventory`
+  logs to stderr so its text/`--json` stdout is pure report. Console logging
+  creates no files and is emitted in read-only mode too; error messages use
+  `settings.redact`, and credentials/cookies are never logged. Requeue and
+  inventory services use their own loggers (`ytm_sync.requeue`,
+  `ytm_sync.inventory`); tests without the CLI are unaffected for info/debug.
 - Maintenance: all rsgain-supported audio under the root is discovered
   (skipping `.ytm-sync`, `playlists`, hidden dirs and symlinks) and planned
   against the `replaygain_files` ledger.  `maintenance.py` owns:

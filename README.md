@@ -411,7 +411,73 @@ without any rekey.
 | `ytm-sync requeue VIDEO_ID...` | Explicitly clear tombstone / unavailable / legacy / failure state (cancels pending delete cleanup) so a later sync downloads it again. Refuses ready/missing and read-only mode. |
 
 Global options (before or after the subcommand): `--read-only`, `--root DIR`
-(repeatable; replaces `OUTPUT_DIRS`), `--help`, `--version`.
+(repeatable; replaces `OUTPUT_DIRS`), `-v`/`--verbose`, `-q`/`--quiet`,
+`--help`, `--version`.
+
+### Console logging and verbosity
+
+Commands log operational progress to the console **while they run**, then print
+the final per-root summaries and `Done. exit=...` line. Log lines are
+single-line, timestamped and level-tagged:
+
+```text
+2026-12-17 02:25:55 INFO    Sync run 20261217T072555Z-5b1045ff: writable; 1 root(s): /music
+2026-12-17 02:25:55 INFO    Inspecting source https://www.youtube.com/playlist?list=...
+2026-12-17 02:25:55 INFO    Source ready: playlist 'Relocated Mix' [PL...] entries=2
+2026-12-17 02:25:55 INFO    Plan /music: 2 download(s) queued (download_new=2); 0 other outcome(s)
+2026-12-17 02:25:56 INFO    Downloaded audio for First Track [R1]: R1.wav (14444 bytes, 0.0s)
+2026-12-17 02:25:56 INFO    MusicBrainz match for First Track [R1]: recording=... release=... confidence=0.95 aligned=True
+2026-12-17 02:25:56 INFO    Published First Track [R1] -> Artist/Album/Artist - First Track.opus (3123456 bytes, artwork=embedded)
+2026-12-17 02:25:56 INFO    Playlist written: playlists/Mix.m3u8 (included=2, omitted=0, diff=...)
+2026-12-17 02:25:56 INFO    ReplayGain plan /music: mode=incremental discovery=fast files=2 new=2 changed=0 up_to_date=0 stale=0 [...]
+2026-12-17 02:25:57 INFO    ReplayGain scanning 2 new file(s) with rsgain custom (-S: skip files already carrying ReplayGain) ...
+2026-12-17 02:25:58 INFO    ReplayGain incremental complete for /music: scanned 2 file(s) (2 new, 0 changed); 0 already up to date
+2026-12-17 02:25:58 INFO    Sending ntfy notification: Downloaded 2 songs
+2026-12-17 02:25:58 INFO    Root /music: finished exit=0 (3.42s)
+2026-12-17 02:25:58 INFO    Root /music: cold state copy updated -> /music/.ytm-sync/state.sqlite3
+2026-12-17 02:25:58 INFO    Sync run 20261217T072555Z-5b1045ff finished: exit=0 (root exits: 0)
+```
+
+**Levels and flags**
+
+| Setting | Console output |
+| --- | --- |
+| default (`info`) | Timestamped operational milestones plus warnings/errors and all final summaries. **Sync:** run start, root start/state load, cold-copy read fallback (`State read-only: active DB missing ... reading cold copy ...`), bootstrap from cold, legacy import, reconcile counts, source inspection, plan and each planned download, download/encode/tag/publish/save stages, playlists, ReplayGain plan/batches/completion, integrity, notifications, cold mirror, root/run finish. **Control:** job start/mode, playlist header fetch, total/del/spoticheck counts, snapshot entry counts, deletion candidate mapping, per-root deletion processing and pending-cleanup counts, each deletion step (entry removed by identity, tombstoned, quarantined), regenerated playlists, sync trigger check, queued roots, spoticheck clear results, cold mirror, job finish counters. **Requeue:** job ids/roots, state path, each requeued/refused/not-found/failed outcome, cold mirror. |
+| `-v` / `--verbose` (`debug`) | Everything above plus debug details: job-lock paths, source membership IDs, full ReplayGain candidate and batch file lists, single-file retries, Opus sizes, artwork/Cover Art Archive lookups, MusicBrainz matching/skipping, tag-validation pass, Navidrome request endpoints and parameter names (never credentials), rsgain command lines, ntfy HTTP accept status, run-record path, state-integrity pass. |
+| `-q` / `--quiet` (`warning`) | Only warnings/errors and the final per-root summaries + `Done. exit=...`; progress and info lines are suppressed. |
+| env `YTM_SYNC_LOG_LEVEL=off` | No console log lines (final summaries still print). `error` limits logs to errors. |
+
+`-v`/`-q` may be given before or after the subcommand; they override
+`YTM_SYNC_LOG_LEVEL` for that run and cannot be combined. Set
+`YTM_SYNC_LOG_LEVEL` in the environment or `.env` (values `debug`, `info`
+default, `warning`/`quiet`, `error`, `off`) for cron/Docker. With Compose, add
+`YTM_SYNC_LOG_LEVEL=debug` (or `warning`) to `.env`; `forcron.sh` passes the
+job command as before. An unrecognised `YTM_SYNC_LOG_LEVEL` value or combining
+`--verbose` with `--quiet` is a configuration error (exit 12, message on
+stderr); a bad env value is still reported even when a valid flag overrides
+the level. For a one-off verbose Docker run:
+
+```bash
+docker compose run --rm ytm-sync sync --verbose
+docker compose run --rm ytm-sync inventory --json        # pure JSON on stdout; logs on stderr
+```
+
+**Where the lines go**
+
+- `sync`, `control` and `requeue` write logs to **stdout** alongside their
+  summaries (fatal configuration/usage errors still go to stderr). `-q`
+  leaves only summaries and warnings/errors, which is convenient when cron
+  output is noisy.
+- `inventory`/`audit` logs to **stderr**; stdout is exactly the text report or,
+  with `--json`, a single JSON document. Progress is never injected into the
+  JSON.
+- Configured secrets (Navidrome password, salt/token, ntfy credentials,
+  cookies/PO tokens) are not logged, and adapter error text uses the same
+  redaction as the run summaries. URLs you place in `urls.txt` are shown when
+  inspecting sources, so do not put signed/secret URLs there. Structured run
+  records under `<root>/.ytm-sync/runs/` and `current.log` are unchanged.
+- Logging is console-only; it creates no extra files. In read-only mode the
+  logs are still emitted, and nothing is written to disk.
 
 ### Exit codes
 
@@ -896,6 +962,22 @@ Navidrome (guest, GET-only):
   from the live host was not reproduced in this environment; the working copy
   is now always a host-local bind directory, and the lock diagnostic hint is
   in place.
+- console logging/verbosity: unit tests cover level resolution/defaults,
+  env aliases, invalid env rejection (also with override flags), handler
+  replacement and logger snapshot/restore, and flag parsing before/after the
+  subcommand. Integration tests drive the real CLI through the full pipeline
+  and check default INFO lines, `-v`/`--verbose` DEBUG details, `-q`/`--quiet`
+  warning-only output, env overrides (valid and invalid), inventory text/JSON
+  stdout purity with logs only on stderr, requeue and control flows, mirror
+  failure ERROR lines/exits, read-only no-write logging, and absence of
+  configured secrets in output. In the rebuilt Docker image with a temporary
+  library, default `sync` printed timestamped INFO lines (`state created`
+  under `/var/lib/ytm-sync`, ReplayGain plan/scan/complete, root finished,
+  cold copy updated, run finished) to stdout with empty stderr; `-v`
+  added DEBUG lines (job lock, active DB path, integrity, run record);
+  `--quiet` (even with `YTM_SYNC_LOG_LEVEL=debug`) printed only the summary and
+  `Done. exit=0`; `inventory --json` produced pure parseable JSON on stdout
+  with the two audit INFO lines on stderr, and `--quiet` left stderr empty.
 
 Not verified live here: a real Navidrome `del`/`spoticheck` mutation
 (deliberately not exercised against the host's production playlists;

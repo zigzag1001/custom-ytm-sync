@@ -300,6 +300,13 @@ class SubsonicClient:
         if extra_params:
             params.update({key: value for key, value in extra_params.items()})
         url = f"{self._base_url()}/rest/{endpoint}"
+        # Log only the endpoint and parameter names: auth params include the
+        # salt/token and must never reach the console.
+        self._logger.debug(
+            "Navidrome request: %s (params: %s)",
+            endpoint,
+            ", ".join(sorted(params)),
+        )
 
         try:
             getter = self._session.get if self._session is not None else requests.get
@@ -308,6 +315,7 @@ class SubsonicClient:
             raise SubsonicError(self._transport_message(endpoint, exc)) from None
 
         status = getattr(response, "status_code", None)
+        self._logger.debug("Navidrome response: %s HTTP %s", endpoint, status)
         if status != 200:
             raise SubsonicError(f"Navidrome {endpoint} request failed with HTTP status {status!r}")
 

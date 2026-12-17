@@ -298,6 +298,7 @@ class PublishService:
         encoded = staging_dir / "ytm-sync-staged.opus"
 
         # 1-2. Transcode and obtain artwork while everything is still staged.
+        logger.info("Encoding Opus: %s (%s)", video_id, raw_audio_path.name)
         try:
             self.encoder(
                 raw_audio_path,
@@ -309,8 +310,19 @@ class PublishService:
             raise PublishError(f"Opus encode failed: {exc}") from exc
         if not encoded.is_file():
             raise PublishError("Opus encode produced no output file")
+        logger.debug(
+            "Opus encode complete: %s (%d bytes)",
+            video_id,
+            encoded.stat().st_size,
+        )
 
         artwork = None
+        logger.debug(
+            "Resolving artwork: %s (MB release=%s, thumbnail=%s)",
+            video_id,
+            metadata.mb_release_id or "none",
+            "yes" if thumbnail_path is not None else ("url" if thumbnail_url else "none"),
+        )
         try:
             artwork = self.artwork_resolver.resolve(
                 thumbnail_path=thumbnail_path,
@@ -322,6 +334,7 @@ class PublishService:
             artwork = None
 
         # 3. Tag and validate in staging.
+        logger.info("Tagging and validating staged Opus: %s", video_id)
         try:
             self.tagger(encoded, metadata, artwork)
         except Exception as exc:
@@ -332,6 +345,7 @@ class PublishService:
                 f"staged Opus failed validation (readable={staged_info.readable}, "
                 f"embedded id={staged_info.youtube_id!r})"
             )
+        logger.debug("Tag validation passed for %s", video_id)
 
         now = self.clock()
 
@@ -348,7 +362,17 @@ class PublishService:
             info = self.audio_info(dest)
             local_file = self._local_file_from_existing(video_id, relative_path, dest, info)
             self.store.record_ready(video_id, local_file, now=now, delete_journal=False)
+            logger.info(
+                "Reusing existing complete file for %s: %s", video_id, relative_path
+            )
             return PublishResult(local_file, relative_path, existing_file_reused=True)
+
+        logger.info(
+            "Publishing %s -> %s (journaled, no-clobber)%s",
+            video_id,
+            relative_path,
+            f" artwork={artwork.source}" if artwork is not None else " artwork=none",
+        )
 
         # 5. Write-ahead journal, then atomic no-clobber publish.
         try:

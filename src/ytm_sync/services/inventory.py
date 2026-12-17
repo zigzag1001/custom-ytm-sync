@@ -69,6 +69,7 @@ Exported helpers reusable by the sync
 from __future__ import annotations
 
 import json
+import logging
 import os
 import stat as stat_module
 from dataclasses import dataclass, field
@@ -112,6 +113,8 @@ from ..models import (
     LocalFile,
 )
 from ..timeutil import UTC, ensure_utc, to_iso, utc_now
+
+logger = logging.getLogger("ytm_sync.inventory")
 
 INVENTORY_SCHEMA_VERSION = 1
 
@@ -1469,6 +1472,11 @@ def build_inventory(
     now = ensure_utc(now_value)
     ai = _resolve_audio_info(audio_info)
 
+    logger.info(
+        "Inventory audit (always read-only): %d root(s): %s",
+        len(settings.roots),
+        ", ".join(str(r) for r in settings.roots),
+    )
     roots: list[RootInventory] = []
     errors: list[str] = []
     for raw_root in settings.roots:
@@ -1503,14 +1511,27 @@ def build_inventory(
             if root_report.status != "ok":
                 errors.append(f"{root_path}: {root_report.error}")
         roots.append(root_report)
+        logger.debug(
+            "Inventory root %s: status=%s entries=%d state_path=%s",
+            root_report.root,
+            root_report.status,
+            len(root_report.entries),
+            root_report.state_path,
+        )
 
-    return InventoryReport(
+    report = InventoryReport(
         generated_at=now,
         roots=tuple(roots),
         errors=tuple(errors),
         schema_version=INVENTORY_SCHEMA_VERSION,
         read_only=True,
     )
+    logger.info(
+        "Inventory audit complete: roots=%d, errors=%d",
+        len(report.roots),
+        len(report.errors),
+    )
+    return report
 
 
 def inventory_to_dict(report: InventoryReport) -> dict[str, Any]:

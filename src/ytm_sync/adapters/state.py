@@ -42,6 +42,7 @@ module-level :data:`UNSET` sentinel used by :meth:`update_pending_work`.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sqlite3
 import stat
@@ -73,6 +74,8 @@ from ..state_paths import state_db_path
 from ..state_copies import bootstrap_active_from_cold
 from ..timeutil import ensure_utc, parse_iso, to_iso, utc_now
 from .fs import CONTROL_DIR, normalize_relative_path
+
+logger = logging.getLogger("ytm_sync.state")
 
 __all__ = [
     "LEGACY_IMPORTED_META_KEY",
@@ -793,13 +796,40 @@ class StateStore:
             if not exists and mirror and self._inspect_db_file(cold_path):
                 source_path = cold_path
                 exists = True
+                logger.info(
+                    "State read-only: active DB missing at %s; reading cold copy %s (in-memory snapshot, nothing written)",
+                    active_path,
+                    cold_path,
+                )
+            elif exists:
+                logger.debug("State read-only: snapshotting %s", source_path)
+            else:
+                if mirror:
+                    logger.debug(
+                        "State read-only: no existing state at %s or %s; using a new in-memory preview",
+                        active_path,
+                        cold_path,
+                    )
+                else:
+                    logger.debug(
+                        "State read-only: no existing state at %s; using a new in-memory preview",
+                        active_path,
+                    )
             wal_nonempty = self._wal_nonempty(source_path) if exists else False
             self._open_readonly(source_path, exists, wal_nonempty)
             return
         if mirror:
             # Fresh host state / moved library: seed the working DB from the
             # cold copy inside the library before opening it read-write.
-            bootstrap_active_from_cold(self.root, self.state_dir)
+            bootstrapped = bootstrap_active_from_cold(self.root, self.state_dir)
+            if bootstrapped is not None:
+                logger.info(
+                    "State: bootstrapped active DB from cold copy %s -> %s",
+                    cold_path,
+                    bootstrapped,
+                )
+            elif self._inspect_db_file(active_path):
+                logger.debug("State: opening existing active DB %s", active_path)
         self._open_readwrite(active_path, self._inspect_db_file(active_path))
 
     def _open_readonly(self, db_path: Path, db_exists_nonempty: bool, wal_nonempty: bool) -> None:

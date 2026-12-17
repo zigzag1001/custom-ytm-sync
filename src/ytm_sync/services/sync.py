@@ -609,6 +609,12 @@ def _execute_planned(
 
     def record_local_failure(message: str) -> TrackOutcome:
         safe = _redact(settings, message)
+        logger.warning(
+            "Local failure for %s [%s]: %s",
+            planned.title or planned.video_id,
+            planned.video_id,
+            safe,
+        )
         try:
             store.record_local_failure(planned.video_id, message=safe, now=clock())
         except Exception as state_exc:  # e.g. DB failure after journal; recovery handles next run
@@ -621,6 +627,13 @@ def _execute_planned(
         staged = None
         while True:
             attempts_in_run += 1
+            logger.info(
+                "Downloading audio: %s [%s] (attempt %d/%d) ...",
+                planned.title or planned.video_id,
+                planned.video_id,
+                attempts_in_run,
+                settings.retry.max_attempts,
+            )
             try:
                 gate.mkdir(stage_dir)
                 staged = adapters.ytmusic.download(planned.video_id, planned.url, stage_dir)
@@ -630,6 +643,13 @@ def _execute_planned(
                 if category == FailureCategory.PERMANENT:
                     safe = _redact(settings, exc.message)
                     reason = exc.permanent_reason or exc.code or "unavailable"
+                    logger.warning(
+                        "Permanent download failure for %s [%s] (%s): %s",
+                        planned.title or planned.video_id,
+                        planned.video_id,
+                        reason,
+                        safe,
+                    )
                     try:
                         store.record_unavailable(
                             planned.video_id, reason=reason, message=safe, now=clock()
@@ -757,6 +777,18 @@ def _execute_planned(
 
         if staged is None:
             return record_local_failure("downloader returned no result")
+        try:
+            downloaded_size = staged.audio_path.stat().st_size
+        except OSError:
+            downloaded_size = 0
+        logger.info(
+            "Downloaded audio for %s [%s]: %s (%d bytes, %.1fs)",
+            planned.title or planned.video_id,
+            planned.video_id,
+            staged.audio_path.name,
+            downloaded_size,
+            elapsed(),
+        )
 
         # Metadata: raw YouTube metadata is authoritative, MusicBrainz optional.
         try:
@@ -778,10 +810,37 @@ def _execute_planned(
                     _redact(settings, exc),
                 )
                 enrichment = None
+        if settings.musicbrainz.enabled and adapters.musicbrainz is not None:
+            if enrichment is not None:
+                logger.info(
+                    "MusicBrainz match for %s [%s]: recording=%s release=%s confidence=%.2f aligned=%s",
+                    planned.title or planned.video_id,
+                    planned.video_id,
+                    enrichment.recording_id or "?",
+                    enrichment.release_id or "?",
+                    enrichment.confidence,
+                    enrichment.release_aligned,
+                )
+            else:
+                logger.info(
+                    "MusicBrainz: no confident match for %s [%s]; keeping YouTube metadata",
+                    planned.title or planned.video_id,
+                    planned.video_id,
+                )
         try:
             resolved = resolve_metadata(source_meta, enrichment)
         except Exception as exc:
             return record_local_failure(f"metadata resolution failed: {exc}")
+        logger.info(
+            "Resolved metadata for %s [%s]: artist=%r title=%r album=%r date=%r genres=%s",
+            planned.video_id,
+            planned.video_id,
+            resolved.artists_display,
+            resolved.title,
+            resolved.album,
+            resolved.date,
+            ", ".join(resolved.genres) or "(none)",
+        )
 
         thumbnail_url = None
         try:
@@ -804,6 +863,15 @@ def _execute_planned(
             raise
         except Exception as exc:
             return record_local_failure(str(exc))
+        logger.info(
+            "Published %s [%s] -> %s (%d bytes, artwork=%s%s)",
+            resolved.title,
+            planned.video_id,
+            published.relative_path,
+            published.local_file.size_bytes,
+            published.local_file.artwork_source,
+            ", reused existing file" if published.existing_file_reused else "",
+        )
 
         line = format_saved_log_line(resolved, published.relative_path)
         result.new_songs.append(display_track(resolved))
@@ -915,6 +983,13 @@ def _process_root_locked(
             result.maintenance.notes.append(
                 f"migrated legacy downloaded.txt: {len(migration.entries)} entr{'y' if len(migration.entries) == 1 else 'ies'}"
             )
+        logger.info(
+            "Root %s: %s legacy downloaded.txt (%d entries)%s",
+            root,
+            "would import" if read_only else "imported",
+            len(migration.entries),
+            " [read-only preview]" if read_only else "",
+        )
         for warning in getattr(migration, "warnings", []) or []:
             result.maintenance.notes.append(_redact(settings, warning))
     elif read_only:
@@ -945,6 +1020,9 @@ def _process_root_locked(
     )
     recovery = publish.recover()
     for rec in recovery:
+        logger.debug(
+            "Publish recovery: %s [%s] -> %s", rec.status, rec.video_id, rec.relative_path
+        )
         result.recovered.append(
             {
                 "video_id": rec.video_id,
@@ -986,6 +1064,12 @@ def _process_root_locked(
                     relative_path=rec.relative_path,
                 )
             )
+            logger.info(
+                "Recovered published track %s [%s] -> %s",
+                title,
+                rec.video_id,
+                rec.relative_path,
+            )
         elif rec.status in {"discarded", "would_discard"}:
             result.maintenance.notes.append(
                 f"publish journal for {rec.video_id} had no published file; it will be downloaded again"
@@ -1008,6 +1092,7 @@ def _process_root_locked(
     if not read_only and work_root.exists():
         for child in list(work_root.iterdir()):
             try:
+                logger.debug("Cleaning stale staging work directory %s", child)
                 gate.rmtree(child)
             except Exception as exc:
                 logger.warning("could not clean stale work dir %s: %s", child, exc)
@@ -1044,9 +1129,30 @@ def _process_root_locked(
         result.maintenance.notes.append(
             "tombstoned file(s) not adopted: " + ", ".join(reconcile.skipped_tombstones)
         )
+    logger.info(
+        "Reconcile %s: adopted=%d relocated=%d restored_ready=%d marked_missing=%d duplicates=%d untracked_foreign=%d tombstones_skipped=%d",
+        root,
+        len(reconcile.adopted),
+        len(reconcile.relocated),
+        len(reconcile.restored_ready),
+        len(reconcile.marked_missing),
+        len(reconcile.duplicates),
+        len(reconcile.untracked_foreign),
+        len(reconcile.skipped_tombstones),
+    )
+    for vid, rel in reconcile.adopted:
+        logger.info("Adopted untracked tagged file: %s -> %s", vid, rel)
+    for vid, old_rel, new_rel in reconcile.relocated:
+        logger.info("Relocated tagged file: %s: %s -> %s", vid, old_rel, new_rel)
 
     # ---- sources + downloads ----------------------------------------------
     urls_present, urls, urls_error = _read_urls(root)
+    if not urls_present:
+        logger.info("Root %s: no urls.txt; skipping source refresh and downloads", root)
+    elif urls_error is not None:
+        logger.warning("Root %s: could not read urls.txt: %s", root, _redact(settings, urls_error))
+    else:
+        logger.info("Root %s: %d configured URL(s)", root, len(urls))
     refreshed: list[tuple[SourceRecord, SourceListing]] = []
     seen_source_ids: set[int] = set()
     if urls_present and urls_error is not None:
@@ -1056,10 +1162,12 @@ def _process_root_locked(
 
     if urls_present and urls_error is None:
         for url in urls:
+            logger.info("Inspecting source %s ...", url)
             try:
                 listing = adapters.ytmusic.inspect_source(url)
             except Exception as exc:
                 message = _redact(settings, exc)
+                logger.warning("Source inspection failed for %s: %s", url, message)
                 category = str(getattr(exc, "category", "") or "")
                 existing = store.find_source_by_url(url)
                 source_id = None
@@ -1110,6 +1218,18 @@ def _process_root_locked(
             source = store.get_source(source.id) or source
             seen_source_ids.add(source.id)
             refreshed.append((source, listing))
+            logger.info(
+                "Source ready: %s %r [%s] entries=%d",
+                source.kind,
+                source.title,
+                source.youtube_id,
+                len(listing.entries),
+            )
+            logger.debug(
+                "Source %s entries: %s",
+                source.youtube_id,
+                ", ".join(entry.video_id for entry in listing.entries) or "(none)",
+            )
             result.source_results.append(
                 SourceResult(
                     url=url,
@@ -1133,6 +1253,11 @@ def _process_root_locked(
             if source.url in configured_urls:
                 continue
             store.set_source_active(source.id, False, now=clock())
+            logger.info(
+                "Deactivated source no longer in urls.txt: %s [%s]",
+                source.title or source.youtube_id,
+                source.youtube_id,
+            )
 
     # ---- plan --------------------------------------------------------------
     planned: list[PlannedDownload] = []
@@ -1191,6 +1316,12 @@ def _process_root_locked(
                                 permanent_reason=availability,
                                 source_ids=source_ids,
                             )
+                        )
+                        logger.info(
+                            "Unavailable in flat listing: %s [%s] availability=%s",
+                            entry.title or video_id,
+                            video_id,
+                            availability,
                         )
                         outcome_seen.add(video_id)
                         continue
@@ -1253,14 +1384,49 @@ def _process_root_locked(
                 if outcome is not None:
                     result.outcomes.append(outcome)
                     outcome_seen.add(video_id)
+                    logger.debug(
+                        "Plan outcome: %s %s [%s]%s",
+                        outcome.outcome,
+                        outcome.title or video_id,
+                        video_id,
+                        f" ({outcome.reason})" if outcome.reason else "",
+                    )
                     if action == PlannedAction.SKIP_WAITING_RETRY:
                         partial_failure = True
                     elif action == PlannedAction.SKIP_LOCAL_FAILURE:
                         partial_failure = True
 
     # ---- execute downloads -------------------------------------------------
+    if urls_present and urls_error is None:
+        planned_counts: dict[str, int] = {}
+        for plan in planned:
+            key = str(plan.action)
+            planned_counts[key] = planned_counts.get(key, 0) + 1
+        counts_text = ", ".join(f"{k}={v}" for k, v in sorted(planned_counts.items())) or "none"
+        logger.info(
+            "Plan %s: %d download(s) queued (%s); %d other outcome(s)%s",
+            root,
+            len(planned),
+            counts_text,
+            len(result.outcomes),
+            " [read-only plan; no downloads executed]" if read_only else "",
+        )
+        for plan in planned:
+            logger.info(
+                "Planned %s: %s [%s] from %s",
+                plan.action.value,
+                plan.title or plan.video_id,
+                plan.video_id,
+                plan.url,
+            )
     if planned and not read_only:
         for plan in planned:
+            logger.info(
+                "Starting download: %s [%s] (%s)",
+                plan.title or plan.video_id,
+                plan.video_id,
+                plan.action.value,
+            )
             try:
                 out = _execute_planned(
                     plan,
@@ -1293,6 +1459,32 @@ def _process_root_locked(
                     source_ids=plan.source_ids,
                 )
             result.outcomes.append(out)
+            if out.outcome == OutcomeKind.SAVED:
+                logger.info(
+                    "Saved %s [%s] -> %s",
+                    out.title or plan.video_id,
+                    plan.video_id,
+                    out.relative_path or "(unknown path)",
+                )
+            elif out.outcome in (
+                OutcomeKind.RETRYABLE_FAILURE,
+                OutcomeKind.LOCAL_FAILURE,
+                OutcomeKind.FAILED,
+            ):
+                logger.warning(
+                    "%s: %s [%s]%s",
+                    out.outcome,
+                    out.title or plan.video_id,
+                    plan.video_id,
+                    f": {out.reason}" if out.reason else "",
+                )
+            elif out.outcome == OutcomeKind.UNAVAILABLE:
+                logger.warning(
+                    "Unavailable: %s [%s]: %s",
+                    out.title or plan.video_id,
+                    plan.video_id,
+                    out.reason,
+                )
             if out.outcome in (OutcomeKind.RETRYABLE_FAILURE, OutcomeKind.LOCAL_FAILURE):
                 partial_failure = True
 
@@ -1306,6 +1498,7 @@ def _process_root_locked(
                 logger.warning("could not remove run work dir %s: %s", run_work_dir, exc)
 
     # ---- playlists ---------------------------------------------------------
+    logger.info("Regenerating playlists under %s ...", root / "playlists")
     try:
         playlist_report = playlists_service.regenerate_playlists(
             store,
@@ -1317,16 +1510,26 @@ def _process_root_locked(
         for entry in playlist_report.entries:
             data = entry.to_dict() if hasattr(entry, "to_dict") else dict(entry)
             result.playlists.append(data)
+            logger.info(
+                "Playlist %s: playlists/%s (included=%s, omitted=%s%s)",
+                data.get("status", ""),
+                data.get("filename", ""),
+                data.get("included", 0),
+                data.get("omitted", 0),
+                f", diff={data['diff']}" if data.get("diff") else "",
+            )
             if read_only and data.get("status") in {"would_write", "would_update"}:
                 result.planned_writes.append(
                     PlannedWrite("playlist", f"playlists/{data.get('filename', '')}", str(data.get("status", "write")).replace("would_", ""), detail=data.get("diff", ""))
                 )
         playlist_errors = list(getattr(playlist_report, "errors", []) or [])
         for err in playlist_errors:
+            logger.warning("Playlist error under %s: %s", root, _redact(settings, err))
             result.errors.append(_redact(settings, err))
             maintenance_failed = True
     except Exception as exc:
         maintenance_failed = True
+        logger.warning("Playlist generation failed under %s: %s", root, _redact(settings, exc))
         result.errors.append(_redact(settings, f"playlist generation failed: {exc}"))
 
     # ---- maintenance: ReplayGain + integrity + post validation -------------
@@ -1406,8 +1609,11 @@ def _process_root_locked(
             maintenance_failed = True
             result.maintenance.integrity = "failed"
             result.maintenance.integrity_errors = [_redact(settings, i) for i in issues]
+            for issue in result.maintenance.integrity_errors:
+                logger.warning("State integrity issue under %s: %s", root, issue)
         else:
             result.maintenance.integrity = "ok"
+            logger.debug("State integrity check passed for %s", root)
     except Exception as exc:
         maintenance_failed = True
         result.maintenance.integrity = "failed"
@@ -1420,6 +1626,11 @@ def _process_root_locked(
                 "post-download validation marked missing: "
                 + ", ".join(f"{vid} ({rel})" for vid, rel in vanished)
             )
+            logger.warning(
+                "Post-download validation marked missing under %s: %s",
+                root,
+                ", ".join(f"{vid} ({rel})" for vid, rel in vanished),
+            )
     except Exception as exc:
         maintenance_failed = True
         result.errors.append(_redact(settings, f"post-download validation failed: {exc}"))
@@ -1428,12 +1639,15 @@ def _process_root_locked(
     if result.new_songs:
         title, body = format_download_notification(result.new_songs)
         if read_only:
+            logger.info("Notification suppressed (read-only): %s", title)
             result.notifications.append(
                 {"title": title, "body": body, "status": "suppressed_read_only"}
             )
         elif adapters.notifier is None or getattr(adapters.notifier, "enabled", True) is False:
+            logger.info("Notification disabled (no ntfy configured): %s", title)
             result.notifications.append({"title": title, "body": body, "status": "disabled"})
         else:
+            logger.info("Sending ntfy notification: %s", title)
             try:
                 delivered = bool(adapters.notifier.send(title, body))
             except Exception:
@@ -1442,12 +1656,16 @@ def _process_root_locked(
                 {"title": title, "body": body, "status": "sent" if delivered else "failed"}
             )
             if not delivered:
+                logger.warning("ntfy notification failed: %s", title)
                 result.maintenance.notes.append("ntfy notification failed (pipeline unaffected)")
+            else:
+                logger.info("ntfy notification sent: %s", title)
 
     # ---- consume coalesced sync triggers at successful completion ----------
     try:
         consumed = store.consume_pending_sync_requests(run_id=run_id, now=clock())
         if consumed:
+            logger.info("Consumed %d pending sync request(s)", consumed)
             result.maintenance.notes.append(
                 f"handled {consumed} pending sync request{'s' if consumed != 1 else ''}"
             )
@@ -1476,6 +1694,7 @@ def _process_root_locked(
                 runs_dir / f"{run_id}.json",
                 json.dumps(result.to_dict(), ensure_ascii=False, indent=2, sort_keys=True) + "\n",
             )
+            logger.debug("Structured run record written: %s", runs_dir / f"{run_id}.json")
         except Exception as exc:
             logger.warning("could not write structured run record: %s", exc)
 
@@ -1499,6 +1718,7 @@ def _run_root(
         maintenance=MaintenanceResult(),
     )
     if not root.exists() or not root.is_dir():
+        logger.error("Root %s: directory does not exist or is not a directory", root)
         result.errors.append(f"root directory does not exist or is not a directory: {root}")
         result.exit_code = exit_code_for_root(root_failed=True, maintenance_failed=False, partial_failure=False)
         result.finished_at = clock()
@@ -1510,17 +1730,38 @@ def _run_root(
         if not settings.read_only:
             lock = RootJobLock(root, state_dir=settings.state_dir)
             if not lock.acquire():
+                logger.info(
+                    "Root %s: skipped - another sync or control job holds %s",
+                    root,
+                    lock.path,
+                )
                 result.skipped_reason = "another sync or control job is running for this root"
                 result.exit_code = 0
                 result.finished_at = clock()
                 return result
+            logger.debug("Root %s: acquired job lock %s", root, lock.path)
         store = StateStore.open(
             root,
             read_only=settings.read_only,
             clock=clock,
             state_dir=settings.state_dir,
         )
+        if settings.read_only:
+            logger.info(
+                "Root %s: state %s (%s) [read-only snapshot; nothing written]",
+                root,
+                "loaded" if store.is_new is False else "preview",
+                store.db_path if store.db_path is not None else "in-memory snapshot",
+            )
+        else:
+            logger.info(
+                "Root %s: state %s (%s)",
+                root,
+                "loaded" if store.is_new is False else "created",
+                store.db_path if store.db_path is not None else "in-memory snapshot",
+            )
         if trigger_only and store.count_pending_sync_requests() == 0:
+            logger.info("Root %s: skipped - no pending sync request", root)
             result.skipped_reason = "no pending sync request"
             result.exit_code = 0
             result.finished_at = clock()
@@ -1540,6 +1781,13 @@ def _run_root(
                 logger.warning("could not close state store for %s: %s", root, exc)
         if lock is not None:
             lock.release()
+    logger.info(
+        "Root %s: finished exit=%d (%.2fs)%s",
+        root,
+        result.exit_code,
+        max(0.0, (result.finished_at or clock()).timestamp() - started.timestamp()),
+        f" errors={len(result.errors)}" if result.errors else "",
+    )
     return result
 
 
@@ -1563,6 +1811,13 @@ def run_sync(
     started = clock()
     actual_run_id = run_id or make_run_id(started)
     actual_adapters = adapters if adapters is not None else default_adapters(settings)
+    logger.info(
+        "Sync run %s: %s; %d root(s): %s",
+        actual_run_id,
+        "read-only plan (no files will be changed)" if settings.read_only else "writable",
+        len(settings.roots),
+        ", ".join(str(r) for r in settings.roots),
+    )
     root_results: list[RootRunResult] = []
     for root in settings.roots:
         if progress is not None:
@@ -1588,8 +1843,20 @@ def run_sync(
             and root.is_dir()
         ):
             try:
-                mirror_cold_state(root, settings.state_dir)
+                cold_path = mirror_cold_state(root, settings.state_dir)
+                if cold_path is not None:
+                    try:
+                        cold_size = cold_path.stat().st_size
+                    except OSError:
+                        cold_size = 0
+                    logger.info(
+                        "Root %s: cold state copy updated -> %s (%d bytes)",
+                        root,
+                        cold_path,
+                        cold_size,
+                    )
             except Exception as exc:
+                logger.error("Root %s: cold state mirror failed: %s", root, exc)
                 root_result.errors.append(
                     _redact(settings, f"cold state backup failed: {exc}")
                 )
@@ -1597,13 +1864,20 @@ def run_sync(
                     [root_result.exit_code, EXIT_ROOT_FAILURE]
                 )
         root_results.append(root_result)
-    return SyncRunResult(
+    run_result = SyncRunResult(
         run_id=actual_run_id,
         started_at=started,
         finished_at=clock(),
         read_only=settings.read_only,
         roots=root_results,
     )
+    logger.info(
+        "Sync run %s finished: exit=%d (root exits: %s)",
+        actual_run_id,
+        run_result.exit_code,
+        "+".join(str(r.exit_code) for r in root_results) or "no roots",
+    )
+    return run_result
 
 
 __all__ = [

@@ -68,6 +68,7 @@ class NtfyNotifier:
             response = poster(url, headers=headers, data=data, auth=auth, timeout=self._settings.timeout)
             status = getattr(response, "status_code", None)
             if isinstance(status, int) and 200 <= status < 300:
+                self._log("debug", f"ntfy notification accepted (HTTP {status})")
                 return True
             self._log("warning", f"ntfy notification failed: unexpected HTTP status {status!r}")
             return False

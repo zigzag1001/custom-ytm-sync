@@ -441,6 +441,11 @@ def _process_root_deletions(
         lock = RootJobLock(root, state_dir=settings.state_dir)
         if not lock.acquire():
             message = "root job lock is busy (sync or another control job is running); deletion deferred"
+            logger.warning(
+                "Root %s: job lock busy; deletion/cleanup deferred (candidates=%d)",
+                root,
+                len(candidates),
+            )
             for cand in candidates:
                 result.deletion_outcomes.append(
                     DeletionOutcome(
@@ -470,6 +475,12 @@ def _process_root_deletions(
             state_dir=settings.state_dir,
         )
         gate = WriteGate(read_only=False, root=root)
+        logger.info(
+            "Root %s: processing deletion candidates=%d (state=%s)",
+            root,
+            len(candidates),
+            store.db_path or "in-memory",
+        )
         # A control job may be the first command run against a legacy library.
         # Import downloaded.txt into state (never modifying the text archive)
         # so local path -> YouTube id mappings are available to deletion.
@@ -490,6 +501,12 @@ def _process_root_deletions(
                     control_failed = True
 
         pending = store.list_pending_work(kind=WorkKind.DELETE)
+        logger.info(
+            "Root %s: pending deletion cleanup rows=%d, new candidates=%d",
+            root,
+            len(pending),
+            len(candidates),
+        )
         if pending or candidates:
             local_failures = _process_pending_deletions(
                 root,
@@ -518,17 +535,25 @@ def _process_root_deletions(
             result.playlist_results.extend(
                 [entry.to_dict() for entry in report.results]
             )
+            logger.info(
+                "Root %s: regenerated %d playlist(s) after deletion phase",
+                root,
+                len(report.results),
+            )
             if getattr(report, "errors", ()):
                 for err in report.errors:
+                    logger.warning("Root %s: playlist update after deletion failed: %s", root, _redact(settings, err))
                     result.errors.append(_redact(settings, f"{root}: playlist update failed: {err}"))
                 control_failed = True
         except Exception as exc:
+            logger.warning("Root %s: playlist update after deletion failed: %s", root, _redact(settings, exc))
             result.errors.append(_redact(settings, f"{root}: playlist update failed: {exc}"))
             control_failed = True
         if control_failed:
             result.exit_code = combine_exit_codes([result.exit_code, EXIT_CONTROL_FAILURE])
     except Exception as exc:
         message = _redact(settings, f"{root}: deletion processing failed: {type(exc).__name__}: {exc}")
+        logger.error("Root %s: deletion processing failed: %s", root, message)
         result.errors.append(message)
         if not candidates:
             result.notes.append(message)
@@ -699,11 +724,27 @@ def _process_pending_deletions(
         video_id = _valid_video_id(str(payload.get("video_id") or ""))
         relative_path = str(payload.get("relative_path") or "")
         identity = _EntryIdentity.from_payload(payload)
+        logger.info(
+            "Deleting track %r [%s] from playlist %r: %s -> %s (video=%s)",
+            title or reported_path,
+            playlist_name,
+            playlist_id,
+            reported_path,
+            relative_path,
+            video_id or "?",
+        )
 
         def fail(message: str, *, bump: bool = True) -> DeletionOutcome:
             nonlocal had_failure
             had_failure = True
             safe = _redact(settings, message)
+            logger.warning(
+                "Deletion issue for %s [%s] (will retry=%s): %s",
+                title or relative_path or reported_path,
+                video_id or "?",
+                bump,
+                safe,
+            )
             try:
                 store.update_pending_work(
                     work.id,
@@ -745,6 +786,13 @@ def _process_pending_deletions(
             if target_index is not None:
                 try:
                     subsonic.remove_entry(playlist_id, target_index)
+                    logger.info(
+                        "Navidrome playlist entry removed: %s [%s] from %r (index %d)",
+                        title or reported_path,
+                        video_id,
+                        playlist_name,
+                        target_index,
+                    )
                 except Exception as exc:
                     result.deletion_outcomes.append(
                         fail(f"Navidrome playlist removal failed: {exc}")
@@ -787,10 +835,17 @@ def _process_pending_deletions(
                 fail(f"playlist entry removed but tombstone could not be recorded: {exc}")
             )
             continue
+        logger.info("Tombstoned %s [%s] at %s", title or video_id, video_id, relative_path)
 
         # ---- Step 3: quarantine the local file -------------------------------
         target = check_audio_target(root, relative_path)
         if target.status == "missing":
+            logger.info(
+                "Deletion cleanup: local file already missing for %s [%s] (%s)",
+                title or video_id,
+                video_id,
+                relative_path,
+            )
             try:
                 store.delete_pending_work(work.id)
             except Exception as exc:
@@ -821,6 +876,13 @@ def _process_pending_deletions(
 
         try:
             trash_path = gate.quarantine(root, relative_path, now=clock())
+            logger.info(
+                "Quarantined %s [%s]: %s -> %s",
+                title or video_id,
+                video_id,
+                relative_path,
+                trash_path,
+            )
         except FileNotFoundError:
             try:
                 store.delete_pending_work(work.id)
@@ -1000,6 +1062,12 @@ def run_control(
     from ..adapters.audio import read_audio_info
 
     audio_info = actual_adapters.audio_info or read_audio_info
+    logger.info(
+        "Control job %s: %s; roots: %s",
+        run_id,
+        "read-only plan (Navidrome GET only)" if settings.read_only else "writable",
+        ", ".join(str(r) for r in settings.roots),
+    )
     try:
         result = _run_control_inner(
             settings,
@@ -1016,6 +1084,7 @@ def run_control(
         raise
     except Exception as exc:
         message = _redact(settings, f"unhandled control error: {type(exc).__name__}: {exc}")
+        logger.error("Control job %s failed unexpectedly: %s", run_id, message)
         result.errors.append(message)
         result.exit_code = combine_exit_codes([result.exit_code, EXIT_CONTROL_FAILURE])
         _notify_control_error(settings, actual_adapters, result, message)
@@ -1028,8 +1097,13 @@ def run_control(
             if not root.exists() or not root.is_dir():
                 continue
             try:
-                mirror_cold_state(root, settings.state_dir)
+                cold_path = mirror_cold_state(root, settings.state_dir)
+                if cold_path is not None:
+                    logger.info(
+                        "Root %s: cold state copy updated -> %s", root, cold_path
+                    )
             except Exception as exc:
+                logger.error("Root %s: cold state mirror failed: %s", root, exc)
                 message = _redact(
                     settings,
                     f"{root}: cold state backup failed: {type(exc).__name__}: {exc}",
@@ -1038,6 +1112,15 @@ def run_control(
                 result.exit_code = combine_exit_codes(
                     [result.exit_code, EXIT_ROOT_FAILURE]
                 )
+    logger.info(
+        "Control job %s finished: exit=%d (deleted=%d, failed_deletions=%d, spoticheck_removed=%d, spoticheck_outcomes=%d)",
+        result.run_id,
+        result.exit_code,
+        result.deleted_count,
+        result.failed_deletion_count,
+        sum(1 for o in result.removal_outcomes if o.status == "removed"),
+        len(result.removal_outcomes),
+    )
     return result
 
 
@@ -1122,6 +1205,7 @@ def _run_control_inner(
     mapper = _mapper(settings)
 
     # ---- fetch playlist headers --------------------------------------------
+    logger.info("Fetching Navidrome playlist headers ...")
     try:
         headers = client.get_playlists()
     except Exception as exc:
@@ -1133,6 +1217,16 @@ def _run_control_inner(
         return result
     del_headers = [p for p in headers if p.name == "del"]
     spoticheck_headers = [p for p in headers if p.name == "spoticheck"]
+    logger.info(
+        "Navidrome playlists: total=%d del=%d spoticheck=%d",
+        len(headers),
+        len(del_headers),
+        len(spoticheck_headers),
+    )
+    logger.debug(
+        "Navidrome playlist names: %s",
+        ", ".join(f"{p.name}[{p.id}]" for p in headers) or "(none)",
+    )
 
     # ---- read-only mode ----------------------------------------------------
     if read_only:
@@ -1147,6 +1241,12 @@ def _run_control_inner(
                 result.exit_code = combine_exit_codes([result.exit_code, EXIT_CONTROL_FAILURE])
         result.deletion_outcomes.extend(
             _plan_deletions_read_only(settings, del_playlists, audio_info=audio_info)
+        )
+        logger.info(
+            "Read-only deletion plan: %d outcome(s) (%d would_delete, %d failed)",
+            len(result.deletion_outcomes),
+            sum(1 for o in result.deletion_outcomes if o.status == "would_delete"),
+            sum(1 for o in result.deletion_outcomes if o.status == "failed"),
         )
         if any(o.status == "failed" for o in result.deletion_outcomes):
             result.exit_code = combine_exit_codes([result.exit_code, EXIT_CONTROL_FAILURE])
@@ -1232,6 +1332,14 @@ def _run_control_inner(
                 )
                 result.exit_code = combine_exit_codes([result.exit_code, EXIT_CONTROL_FAILURE])
 
+        logger.info(
+            "Control snapshots: del playlists=%d entries=%d; spoticheck playlists=%d entries=%d",
+            len(del_playlists),
+            sum(len(p.entries) for p in del_playlists),
+            len(spoticheck_playlists),
+            sum(len(p.entries) for p in spoticheck_playlists),
+        )
+
         # ---- deletion phase -------------------------------------------------
         candidates_by_root: dict[str, list[_DeleteCandidate]] = {}
         candidate_roots_order: list[Path] = []
@@ -1286,6 +1394,12 @@ def _run_control_inner(
                         relative_path=mapped.relative_path,
                     )
                 )
+        logger.info(
+            "Deletion candidates: %d valid across %d root(s); %d pre-validation failure(s)",
+            sum(len(items) for items in candidates_by_root.values()),
+            len(candidates_by_root),
+            sum(1 for o in result.deletion_outcomes if o.status == "failed"),
+        )
 
         # Roots to inspect: roots with valid candidates, plus roots with an
         # existing state DB which may contain pending deletion cleanup.
@@ -1302,6 +1416,10 @@ def _run_control_inner(
             if (has_candidates or has_pending_db) and key not in seen_root_keys:
                 seen_root_keys.add(key)
                 roots_to_process.append(root)
+        logger.debug(
+            "Control roots to inspect for deletion/cleanup: %s",
+            ", ".join(str(r) for r in roots_to_process) or "(none)",
+        )
         for root in candidate_roots_order:
             key = os.path.normcase(str(root))
             if key not in seen_root_keys:
@@ -1327,6 +1445,12 @@ def _run_control_inner(
         # ---- spoticheck trigger + --forcesync --------------------------------
         spoticheck_has_entries = any(bool(p.entries) for p in spoticheck_playlists)
         trigger_requested = spoticheck_has_entries or force_sync
+        logger.info(
+            "Sync trigger check: spoticheck entries=%d, force_sync=%s, trigger=%s",
+            sum(len(p.entries) for p in spoticheck_playlists),
+            force_sync,
+            trigger_requested,
+        )
         if trigger_requested:
             all_roots_valid = all(r.exists() and r.is_dir() for r in settings.roots)
             queue_errors: list[str] = []
@@ -1364,6 +1488,12 @@ def _run_control_inner(
                     queue_errors.append(message)
                     result.errors.append(message)
                     result.exit_code = combine_exit_codes([result.exit_code, EXIT_CONTROL_FAILURE])
+            if queued_roots:
+                logger.info(
+                    "Queued sync request for %d root(s): %s",
+                    len(queued_roots),
+                    ", ".join(str(r) for r in queued_roots),
+                )
 
             should_run = bool(queued_roots) and (
                 force_sync or (spoticheck_has_entries and not queue_errors)
@@ -1397,14 +1527,36 @@ def _run_control_inner(
                     )
                     and not queue_errors
                 )
+                logger.info(
+                    "spoticheck: sync handled_ok=%s%s",
+                    handled_ok,
+                    "; clearing entries by identity" if handled_ok else "; entries remain for retry",
+                )
                 if handled_ok:
                     for playlist in spoticheck_playlists:
                         if not playlist.entries:
                             continue
+                        logger.info(
+                            "Clearing %d spoticheck entr%s from playlist %s [%s] ...",
+                            len(playlist.entries),
+                            "y" if len(playlist.entries) == 1 else "ies",
+                            playlist.name or "spoticheck",
+                            playlist.id,
+                        )
                         outcomes = _clear_playlist_entries_by_identity(
                             client, playlist, settings=settings
                         )
                         result.removal_outcomes.extend(outcomes)
+                        logger.info(
+                            "spoticheck clear result for playlist %s [%s]: %s",
+                            playlist.name or "spoticheck",
+                            playlist.id,
+                            ", ".join(
+                                f"{status}={sum(1 for o in outcomes if o.status == status)}"
+                                for status in sorted({o.status for o in outcomes})
+                            )
+                            or "no entries",
+                        )
                         failed = [o for o in outcomes if o.status == "failed"]
                         if failed:
                             for outcome in failed:
