@@ -16,6 +16,7 @@ Static, offline checks on the committed deployment artifacts:
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import shutil
@@ -600,13 +601,51 @@ def test_essentia_cpu_tagger_image_vendor_and_env_example(repo_root: Path) -> No
         path = vendor / name
         assert path.stat().st_size > 0, f"empty vendored file {path}"
     vendor_md = (vendor / "VENDOR.md").read_text(encoding="utf-8")
+    vendor_flat = " ".join(vendor_md.split())
     assert "zigzag1001/opus_Essentia-to-Metadata" in vendor_md
-    assert "a49437f512b34ee9edbf7ae0d3d30d46b1ac59e0" in vendor_md
+    # Vendored file is the branch head d1749f4 (actual temp-WAV conversion),
+    # NOT the earlier merged-then-reverted a49437f attempt or upstream main.
+    assert "from branch `origin/copilot/create-wav-for-analysis`" in vendor_md
+    assert "commit `d1749f4f7b979e216bbd51be08bd8e03e53b4384`" in vendor_md
+    assert "Add temporary WAV conversion for Opus analysis" in vendor_md
+    assert "_load_audio_for_analysis()" in vendor_flat
+    assert "temporary 16 kHz mono" in vendor_flat and "`pcm_s16le` WAV with `ffmpeg`" in vendor_flat
+    assert "`-vn -ac 1 -ar 16000 -c:a pcm_s16le`" in vendor_flat
+    assert "deletes the temp file in a `finally`" in vendor_flat
+    assert "`GENRE`/`MOOD`/`ESSENTIA_*` back to the Opus" in vendor_flat
+    # ffmpeg runtime requirement + note that the fork branch's own Dockerfile
+    # lacks ffmpeg (standalone tagger containers need it added).
+    assert "`ffmpeg` is required at runtime for the conversion and must be on `PATH`" in vendor_flat
+    assert "fork branch's own `Dockerfile` does not add an `ffmpeg` package" in vendor_flat
+    assert "add `ffmpeg` to their apt dependencies" in vendor_flat
+    # Older hashes appear ONLY as explained history: a49437f = earlier merged
+    # PR #1 attempt reverted on main; ff03317 = upstream main that reverts it.
+    assert "earlier merged Opus temp-WAV analysis commit (`a49437f`, PR #1)" in vendor_flat
+    assert "The fork's `main` (`ff03317`) reverts" in vendor_flat
+    assert vendor_md.count("a49437f") == 1 and vendor_md.count("ff03317") == 2
+    assert vendor_md.count("d1749f4") == 2  # full commit bullet + branch-head reference
     assert "verbatim" in vendor_md.lower()
     assert "essentia-tensorflow==2.1b6.dev1389" in vendor_md
     assert "single-file CPU mode" in vendor_md
-    assert "No source changes were made" in vendor_md
-    tag_src = (vendor / "tag_music.py").read_text(encoding="utf-8")
+    assert "no source changes were made" in vendor_md.lower()
+    tag_bytes = (vendor / "tag_music.py").read_bytes()
+    tag_src = tag_bytes.decode("utf-8")
+    # Exact content hash of the vendored file as a git blob: this is the
+    # verbatim fork branch head d1749f4 (git blob 2e686172...), not a local edit.
+    blob_hash = hashlib.sha1(
+        b"blob " + str(len(tag_bytes)).encode("ascii") + b"\0" + tag_bytes
+    ).hexdigest()
+    assert blob_hash == "2e68617275b0e5c589df9efa4a57e62412c6f6a5", blob_hash
+    # The actual temporary-WAV conversion branch code is what is vendored:
+    # _load_audio_for_analysis() -> ffmpeg -> temp 16 kHz mono pcm_s16le WAV,
+    # cleaned up in finally; tags are written back to the Opus file.
+    assert "def _load_audio_for_analysis(" in tag_src
+    assert "tempfile.NamedTemporaryFile" in tag_src
+    assert "'ffmpeg'" in tag_src or '"ffmpeg"' in tag_src
+    assert "'-vn'" in tag_src and "'-ac'" in tag_src and "'-ar'" in tag_src
+    assert "pcm_s16le" in tag_src
+    assert "_load_audio_for_analysis(filepath" in tag_src
+    assert "finally:" in tag_src
     for flag in (
         "--auto",
         "--single-file",
@@ -658,9 +697,35 @@ def test_essentia_cpu_tagger_image_vendor_and_env_example(repo_root: Path) -> No
 
     # ---- README Essentia section + workflow/logging/failure docs --------------
     readme = _read(repo_root, "README.md")
+    # Flatten for phrase matching; strip only leading markdown blockquote
+    # markers so phrases continuing across quoted lines still join with a
+    # single space while literal "<title>"/"<id>" text is preserved.
+    readme_flat = " ".join(
+        " ".join(line.strip().lstrip(">").strip() for line in readme.splitlines()).split()
+    )
     assert "### Essentia CPU genre and mood tagging (new tracks)" in readme
     assert "zigzag1001/opus_Essentia-to-Metadata" in readme
-    assert "a49437f512b34ee9edbf7ae0d3d30d46b1ac59e0" in readme
+    # Correct provenance: branch origin/copilot/create-wav-for-analysis at full
+    # head d1749f4f7b979e216bbd51be08bd8e03e53b4384; a49437f/ff03317 only history.
+    assert "origin/copilot/create-wav-for-analysis" in readme
+    assert "`origin/copilot/create-wav-for-analysis` branch, head `d1749f4f7b979e216bbd51be08bd8e03e53b4384`" in readme_flat
+    assert "Add temporary WAV conversion for Opus analysis" in readme_flat
+    assert "`_load_audio_for_analysis()` converts an `.opus` input to a temporary 16 kHz mono `pcm_s16le` WAV with `ffmpeg`" in readme_flat
+    assert "`-vn -ac 1 -ar 16000 -c:a pcm_s16le`" in readme_flat
+    assert "deletes the temp file in a `finally`" in readme_flat
+    assert "the existing tag writer writes the tags back to the Opus file" in readme_flat
+    assert "No changes were made to the vendored source" in readme_flat
+    # History only: earlier merged PR #1 attempt reverted on main; upstream main.
+    assert "the fork's `main` (`ff03317`) reverts the earlier merged PR #1 attempt (`a49437f`)" in readme_flat
+    assert "which is why the conversion branch is used" in readme_flat
+    assert "With the fork's upstream `main` (`ff03317`) the same Opus failed" in readme_flat
+    assert readme.count("a49437f") == 1
+    # ffmpeg requirement + standalone tagger Dockerfile caveat.
+    assert "`ffmpeg` must be on `PATH` (it is in the ytm-sync Docker image)" in readme_flat
+    assert "fork branch's own `Dockerfile` does not add an `ffmpeg` package" in readme_flat
+    assert "add `ffmpeg` to their apt dependencies too" in readme_flat
+    # Live verification note references the branch head d1749f4 script.
+    assert "(`origin/copilot/create-wav-for-analysis` @ `d1749f4` script)" in readme_flat
     assert "essentia-tensorflow==2.1b6.dev1389" in readme
     assert "no GPU, CUDA driver or NVIDIA toolkit is used" in readme
     # Manual CPU command equivalence and exact default flags.
@@ -670,7 +735,6 @@ def test_essentia_cpu_tagger_image_vendor_and_env_example(repo_root: Path) -> No
     assert "--log-dir <root>/.ytm-sync/essentia-logs/<video_id>" in readme
     assert "--overwrite" in readme
     # Pipeline placement + final-facts guarantees.
-    readme_flat = " ".join(readme.split())
     assert "and before the write-ahead journal and atomic publish" in readme_flat
     assert "no post-publish in-place rewrite of library audio" in readme_flat
     assert "`local_files.size_bytes`/`mtime_ns`, playlists, the ReplayGain ledger" in readme_flat
@@ -703,8 +767,8 @@ def test_essentia_cpu_tagger_image_vendor_and_env_example(repo_root: Path) -> No
     assert "Read-only runs never invoke Essentia (nothing is published)" in readme_flat
     assert "essentia-logs/<video_id>" in readme
     # Earlier README sections cross-reference the feature (image size/defaults).
-    assert "The image enables Essentia tagging of new tracks by default" in " ".join(readme.split())
-    assert "set `YTM_SYNC_ESSENTIA_ENABLED = 0` in `.env` to turn it off" in " ".join(readme.split())
+    assert "The image enables Essentia tagging of new tracks by default" in readme_flat
+    assert "set `YTM_SYNC_ESSENTIA_ENABLED = 0` in `.env` to turn it off" in readme_flat
 
     # ---- ARCHITECTURE contract: adapter, failure mapping, publish placement --
     arch = _read(repo_root, "docs/ARCHITECTURE.md")
@@ -715,7 +779,24 @@ def test_essentia_cpu_tagger_image_vendor_and_env_example(repo_root: Path) -> No
     assert "--auto --single-file -w 1 -g <genres> -gt <genre_threshold> -mt <mood_threshold> -gf <format> --max-duration <seconds> --log-dir <root>/.ytm-sync/essentia-logs/<video_id>" in arch_flat
     assert "Defaults match the manual tagger run (5 genres, genre threshold 10%, mood threshold 0.5%, parent_child, confidence tags on, 300s analysis, overwrite on)" in arch_flat
     assert "enabled default False in settings; Docker image ENV sets enabled=1, model dir `/app/essentia_models`" in arch_flat
-    assert "a49437f" in arch and "ff03317" in arch
+    # ARCHITECTURE: actual temp-WAV conversion branch d1749f4 is vendored;
+    # a49437f/ff03317 appear only as the earlier merged attempt/upstream main.
+    assert "actual temp-WAV conversion branch `origin/copilot/create-wav-for-analysis` (head `d1749f4`)" in arch_flat
+    assert "`_load_audio_for_analysis()` converts `.opus` to a temp 16 kHz mono `pcm_s16le` WAV with `ffmpeg` (`-vn -ac 1 -ar 16000 -c:a pcm_s16le`)" in arch_flat
+    assert "removes the temp file in `finally`, and writes tags back to Opus" in arch_flat
+    assert "not from `main` (`ff03317` reverts the earlier merged PR #1 `a49437f`; Essentia CPU `MonoLoader` fails on Opus with `Unsupported codec!`)" in arch_flat
+    assert "Files are verbatim; no changes; provenance/license in `VENDOR.md`/`LICENSE`" in arch_flat
+    assert arch.count("a49437f") == 1 and arch.count("ff03317") == 1
+    # ffmpeg requirement + standalone tagger container caveat in ARCHITECTURE.
+    assert "`ffmpeg` is in the ytm-sync Docker image (the fork branch's own Dockerfile does not add it, so standalone tagger containers built from that branch need `ffmpeg` too)" in arch_flat
+    assert "vendor/essentia_tagger/ verbatim fork tag_music.py from branch origin/copilot/create-wav-for-analysis (d1749f4)" in arch_flat
+    # Adapter docstring carries the corrected branch provenance too.
+    essentia_doc = _read(repo_root, "src/ytm_sync/adapters/essentia.py")
+    essentia_doc_flat = " ".join(essentia_doc.split())
+    assert "branch ``origin/copilot/create-wav-for-analysis`` (commit ``d1749f4``" in essentia_doc_flat
+    assert "temporary 16 kHz mono WAV with ``ffmpeg`` for analysis" in essentia_doc_flat
+    assert "writes the tags back to the Opus file" in essentia_doc_flat
+    assert "``main`` reverted the earlier merged attempt" in essentia_doc_flat
     assert "Unsupported codec!" in arch_flat
     assert "`ytm_sync.errors.EssentiaTaggingError`" in arch_flat
     assert "`TF_CPP_MIN_LOG_LEVEL=3`" in arch_flat

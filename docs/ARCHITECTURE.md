@@ -34,7 +34,7 @@ src/ytm_sync/
     rsgain.py          full-root `rsgain easy ...` + explicit-file `rsgain custom ...` wrapper
     subsonic.py        Navidrome/Subsonic client: token auth, typed envelope/errors
     notifier.py        ntfy adapter (timeout, status checks, never raises)
-  vendor/essentia_tagger/  verbatim fork tag_music.py from Opus-support commit a49437f,
+  vendor/essentia_tagger/  verbatim fork tag_music.py from branch origin/copilot/create-wav-for-analysis (d1749f4),
                            download_models.sh, LICENSE, VENDOR.md (not imported)
   services/
     sync.py            per-root orchestration
@@ -544,12 +544,17 @@ expose cookies or PO tokens.
   False in settings; Docker image ENV sets enabled=1, model dir
   `/app/essentia_models`; `YTM_SYNC_ESSENTIA_SCRIPT`/`_PYTHON` override the
   vendored script/interpreter).
-- The vendored tagger is from the fork's Opus-support commit `a49437f`
-  (temp 16 kHz mono WAV conversion via `ffmpeg` for `.opus` analysis, tags
-  written back to Opus), not from `main` (`ff03317` reverts it; Essentia CPU
-  `MonoLoader` fails on Opus with `Unsupported codec!`). Files are verbatim;
-  no changes; provenance/license in `VENDOR.md`/`LICENSE`.  `ffmpeg` is in
-  the Docker image.
+- The vendored tagger is from the fork's actual temp-WAV conversion branch
+  `origin/copilot/create-wav-for-analysis` (head `d1749f4`): its
+  `_load_audio_for_analysis()` converts `.opus` to a temp 16 kHz mono
+  `pcm_s16le` WAV with `ffmpeg` (`-vn -ac 1 -ar 16000 -c:a pcm_s16le`) for
+  analysis, removes the temp file in `finally`, and writes tags back to Opus;
+  not from `main` (`ff03317` reverts the earlier merged PR #1 `a49437f`;
+  Essentia CPU `MonoLoader` fails on Opus with `Unsupported codec!`). Files
+  are verbatim; no changes; provenance/license in `VENDOR.md`/`LICENSE`.
+  `ffmpeg` is in the ytm-sync Docker image (the fork branch's own Dockerfile
+  does not add it, so standalone tagger containers built from that branch
+  need `ffmpeg` too).
 - Failure mapping: disabled/missing staged file/missing script/launch
   OSError/nonzero exit/timeout (`subprocess.TimeoutExpired`, default 300s,
   configurable)/`Error writing tags`/unreadable readback/exit 0 with no

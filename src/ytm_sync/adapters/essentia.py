@@ -1,8 +1,9 @@
 """CPU Essentia content tagging for newly encoded Opus files.
 
 The tagger is the user's Opus-supporting fork, vendored under
-``ytm_sync/vendor/essentia_tagger/`` from its ``a49437f`` Opus-analysis commit
-(the fork's current ``main`` reverted that work, and Essentia's CPU
+``ytm_sync/vendor/essentia_tagger/`` from its actual temporary-WAV conversion
+branch ``origin/copilot/create-wav-for-analysis`` (commit ``d1749f4``; the
+fork's ``main`` reverted the earlier merged attempt, and Essentia's CPU
 ``MonoLoader`` cannot decode Ogg Opus directly).  That tagger converts the
 Opus input to a temporary 16 kHz mono WAV with ``ffmpeg`` for analysis and
 writes the tags back to the Opus file.  It runs as a separate Python subprocess

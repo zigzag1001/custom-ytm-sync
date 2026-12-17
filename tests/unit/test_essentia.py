@@ -83,7 +83,9 @@ def test_bundled_tagger_script_and_license_are_vendored() -> None:
         assert model in downloads
     note = (vendor / "VENDOR.md").read_text(encoding="utf-8")
     assert "zigzag1001/opus_Essentia-to-Metadata" in note
-    assert "a49437f512b34ee9edbf7ae0d3d30d46b1ac59e0" in note
+    assert "d1749f4f7b979e216bbd51be08bd8e03e53b4384" in note
+    assert "origin/copilot/create-wav-for-analysis" in note
+    assert "_load_audio_for_analysis" in note
     assert "verbatim files" in note
 
 

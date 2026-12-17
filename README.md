@@ -805,18 +805,25 @@ tagger's documented ~5–15s per track on CPU plus a few seconds of model load
 for each new track (a short 3s test Opus took ~4s wall including model load in
 the built image). Existing READY/skipped tracks cost nothing.
 
-> **Vendored tagger note.** The fork's current `main` (`ff03317`) reverts the
-> Opus temp-WAV analysis commit. Essentia's CPU `MonoLoader` cannot decode Ogg
-> Opus directly — a live run against the built image failed every `.opus` with
-> `AudioLoader: Unsupported codec!`. This repository therefore vendors
-> `tag_music.py` verbatim from the fork's own Opus-support commit
-> `a49437f512b34ee9edbf7ae0d3d30d46b1ac59e0` (PR #1), which converts the Opus
-> input to a temporary 16 kHz mono WAV with `ffmpeg` for analysis and then
-> writes the resulting tags back to the Opus file. No changes were made to the
+> **Vendored tagger note.** The actual temporary-WAV conversion lives on the
+> fork's `origin/copilot/create-wav-for-analysis` branch, head
+> `d1749f4f7b979e216bbd51be08bd8e03e53b4384` (“Add temporary WAV conversion
+> for Opus analysis”). This repository vendors that branch's `tag_music.py`
+> verbatim. Essentia's CPU `MonoLoader` cannot decode Ogg Opus directly — a
+> live run against the built image failed every `.opus` with
+> `AudioLoader: Unsupported codec!`; the fork's `main` (`ff03317`) reverts the
+> earlier merged PR #1 attempt (`a49437f`), which is why the conversion branch
+> is used. Its `_load_audio_for_analysis()` converts an `.opus` input to a
+> temporary 16 kHz mono `pcm_s16le` WAV with `ffmpeg` (`-vn -ac 1 -ar 16000
+> -c:a pcm_s16le`), deletes the temp file in a `finally`, and the existing tag
+> writer writes the tags back to the Opus file. No changes were made to the
 > vendored source; see
 > [`src/ytm_sync/vendor/essentia_tagger/VENDOR.md`](src/ytm_sync/vendor/essentia_tagger/VENDOR.md).
-> `ffmpeg` must be on `PATH` for this conversion (it is in the Docker image).
-> Set `YTM_SYNC_ESSENTIA_SCRIPT` to use your own tagger checkout instead.
+> `ffmpeg` must be on `PATH` (it is in the ytm-sync Docker image). Note that
+> the fork branch's own `Dockerfile` does not add an `ffmpeg` package, so if
+> you build the standalone tagger CPU/GPU containers from that branch, add
+> `ffmpeg` to their apt dependencies too. Set `YTM_SYNC_ESSENTIA_SCRIPT` to
+> use your own tagger checkout instead.
 
 **Where in the pipeline.** Essentia runs on the **staged** Opus after base
 metadata and artwork tagging/validation and before the write-ahead journal and
@@ -1303,13 +1310,14 @@ Navidrome (guest, GET-only):
   `-v` shows staging/publish debug lines and `-q` preserves the tagging
   warning. Dockerfile/vendor/.env/README/ARCHITECTURE are cross-checked.
   Live in the built CPU-only Docker image: the vendored tagger
-  (`a49437f` script) converted a generated Opus to a temporary WAV via
+  (`origin/copilot/create-wav-for-analysis` @ `d1749f4` script) converted a
+  generated Opus to a temporary WAV via
   `ffmpeg`, analyzed it (model load + 3s clip ≈ 4s wall total) and wrote
   `GENRE=Electronic - Experimental; ...`, `MOOD=Relaxing; Meditative;
   Soundscape`, `ESSENTIA_GENRE=...`, `ESSENTIA_MOOD=...`, preserving
   TITLE/ARTIST/ALBUM. With the fork's upstream `main` (`ff03317`) the same
-  Opus failed with `AudioLoader: Unsupported codec!`, which is why the Opus
-  support commit is vendored. A real `PublishService.publish` run inside the
+  Opus failed with `AudioLoader: Unsupported codec!`, which is why the
+  conversion branch is vendored. A real `PublishService.publish` run inside the
   image (real ffmpeg encode, base mutagen tags, real Essentia CPU subprocess,
   real audio validation and atomic publish) produced a final file whose
   `local_files.size_bytes` and `mtime_ns` exactly matched the published

@@ -13,7 +13,6 @@ import tempfile
 from pathlib import Path
 from datetime import datetime
 import platform
-from contextlib import contextmanager
 import numpy as np
 
 # Essentia/TF imports are deferred to EssentiaAnalyzer.__init__ and worker
@@ -59,66 +58,57 @@ MOOD_MODEL = f"{MODEL_DIR}/mtg_jamendo_moodtheme-discogs-effnet-1.pb"
 MOOD_METADATA = f"{MODEL_DIR}/mtg_jamendo_moodtheme-discogs-effnet-1.json"
 
 
-@contextmanager
-def _analysis_input_path(filepath, sample_rate=16000):
-    """Yield file path to analyze, converting Opus to a temporary WAV when needed."""
-    source_path = Path(filepath)
+def _load_audio_for_analysis(filepath, sample_rate=16000, resample_quality=1):
+    """Load audio for analysis, converting Opus to temporary WAV first."""
+    from essentia.standard import MonoLoader
+
+    filepath = Path(filepath)
+    source_path = str(filepath)
     temp_wav_path = None
-    analysis_path = str(source_path)
 
     try:
-        if source_path.suffix.lower() == '.opus':
-            fd, temp_wav_path = tempfile.mkstemp(suffix='.wav', prefix='essentia-opus-')
-            os.close(fd)
-            analysis_path = temp_wav_path
-
-            ffmpeg_command = [
-                'ffmpeg',
-                '-v', 'error',
-                '-y',
-                '-i', str(source_path),
-                '-ac', '1',
-                '-ar', str(sample_rate),
-                '-c:a', 'pcm_s16le',
-                analysis_path
-            ]
+        if filepath.suffix.lower() == '.opus':
+            with tempfile.NamedTemporaryFile(suffix='.wav', delete=False) as temp_wav:
+                temp_wav_path = temp_wav.name
 
             try:
                 subprocess.run(
-                    ffmpeg_command,
+                    [
+                        'ffmpeg',
+                        '-y',
+                        '-i', source_path,
+                        '-vn',
+                        '-ac', '1',
+                        '-ar', str(sample_rate),
+                        '-c:a', 'pcm_s16le',
+                        temp_wav_path
+                    ],
                     check=True,
-                    capture_output=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
                     text=True
                 )
             except FileNotFoundError as e:
-                raise RuntimeError(
-                    "FFmpeg is required to analyze .opus files but was not found in PATH"
-                ) from e
+                raise RuntimeError("ffmpeg is required to analyze .opus files but was not found") from e
             except subprocess.CalledProcessError as e:
-                ffmpeg_error = (e.stderr or '').strip() or 'unknown FFmpeg error'
+                error_output = (e.stderr or '').strip()
                 raise RuntimeError(
-                    f"FFmpeg failed to convert '{source_path}' for analysis: {ffmpeg_error}"
+                    f"ffmpeg failed to convert .opus file: {error_output or e}"
                 ) from e
 
-        yield analysis_path
+            source_path = temp_wav_path
+
+        return MonoLoader(
+            filename=source_path,
+            sampleRate=sample_rate,
+            resampleQuality=resample_quality
+        )()
     finally:
         if temp_wav_path and os.path.exists(temp_wav_path):
             try:
                 os.remove(temp_wav_path)
             except OSError:
                 pass
-
-
-def _load_analysis_audio(filepath, sample_rate=16000):
-    """Load audio for analysis, converting Opus input to temporary WAV if needed."""
-    from essentia.standard import MonoLoader
-
-    with _analysis_input_path(filepath, sample_rate=sample_rate) as analysis_path:
-        return MonoLoader(
-            filename=analysis_path,
-            sampleRate=sample_rate,
-            resampleQuality=1
-        )()
 
 
 def format_genre_tag(raw_genre, style='parent_child'):
@@ -435,7 +425,7 @@ class EssentiaAnalyzer:
         """Analyze a single audio file"""
         try:
             # Load audio (resampled to 16kHz, quality=1 is adequate for ML classification)
-            audio = _load_analysis_audio(filepath, sample_rate=16000)
+            audio = _load_audio_for_analysis(filepath, sample_rate=16000, resample_quality=1)
             
             # Truncate to max duration — genre/mood classification doesn't need
             # the full track and this dramatically speeds up long files
@@ -926,7 +916,7 @@ def _worker_process_file(args):
             if has_existing_tags(filepath, config_dict['enable_genres'], config_dict['enable_moods']):
                 return {'filepath': filepath_str, 'status': 'skipped'}
 
-        audio = _load_analysis_audio(filepath_str, sample_rate=16000)
+        audio = _load_audio_for_analysis(filepath_str, sample_rate=16000, resample_quality=1)
 
         # Truncate to max duration
         max_samples = int(config_dict['max_audio_duration'] * 16000)
