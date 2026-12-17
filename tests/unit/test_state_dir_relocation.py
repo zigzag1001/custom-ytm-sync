@@ -14,6 +14,13 @@ from ytm_sync.adapters.locking import RootJobLock
 from ytm_sync.adapters.state import StateStore
 from ytm_sync.config import parse_settings
 from ytm_sync.errors import ConfigError, StateError
+from ytm_sync.state_copies import (
+    bootstrap_active_from_cold,
+    cold_state_db_path,
+    existing_state_db_path,
+    mirror_cold_state,
+    state_db_exists,
+)
 from ytm_sync.state_paths import lock_dir, root_key, state_db_path
 
 
@@ -158,3 +165,212 @@ def test_locked_wal_initialisation_reports_step_and_actionable_hint(tmp_path: Pa
     assert "/var/lib/ytm-sync" in message
     assert "no other ytm-sync" in message
     assert str(db) in message
+
+
+# ---------------------------------------------------------------------------
+# Cold in-library copies: mirror, fallback, bootstrap
+# ---------------------------------------------------------------------------
+
+
+def _write_active(root: Path, state: Path, value: str = "from-active") -> Path:
+    with StateStore.open(root, state_dir=state) as store:
+        assert store.db_path is not None
+        store.set_meta("marker", value)
+        return store.db_path
+
+
+def test_mirror_cold_state_snapshots_active_db_including_uncheckpointed_wal(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "music"
+    root.mkdir()
+    state = tmp_path / "host-state"
+    # Keep the active store open so the latest commit lives in its WAL.
+    with StateStore.open(root, state_dir=state) as active:
+        active.set_meta("marker", "wal-value")
+        cold = mirror_cold_state(root, state)
+        expected = cold_state_db_path(root)
+        assert cold == expected == root / ".ytm-sync" / "state.sqlite3"
+        assert cold.is_file()
+        # Cold is one standalone SQLite file: no sidecars or locks in library.
+        assert not Path(str(cold) + "-wal").exists()
+        assert not Path(str(cold) + "-shm").exists()
+        assert not Path(str(cold) + "-journal").exists()
+        assert not (root / ".ytm-sync" / "locks").exists()
+        # Reading the cold copy in isolation sees the committed WAL value.
+        with StateStore.open(root, read_only=True) as from_cold:
+            assert from_cold.is_new is False
+            assert from_cold.db_path == cold
+            assert from_cold.get_meta("marker") == "wal-value"
+        # Active store still usable after the online backup.
+        active.set_meta("marker", "active-after-mirror")
+        assert active.get_meta("marker") == "active-after-mirror"
+    # A mirror after clean close picks up the latest active value; stale
+    # sidecars next to the cold path are removed.
+    Path(str(expected) + "-wal").write_bytes(b"stale")
+    Path(str(expected) + "-shm").write_bytes(b"stale")
+    assert mirror_cold_state(root, state) == expected
+    assert not Path(str(expected) + "-wal").exists()
+    assert not Path(str(expected) + "-shm").exists()
+    with StateStore.open(root, read_only=True) as from_cold:
+        assert from_cold.get_meta("marker") == "active-after-mirror"
+    # No relocation => no cold copy; no active DB => nothing to mirror.
+    assert mirror_cold_state(root, None) is None
+    empty_root = tmp_path / "empty"
+    empty_root.mkdir()
+    assert mirror_cold_state(empty_root, state) is None
+    assert not cold_state_db_path(empty_root).exists()
+
+
+def test_existing_state_db_path_and_state_db_exists_prefer_active_then_cold(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "music"
+    root.mkdir()
+    state = tmp_path / "host-state"
+    active = state_db_path(root, state)
+    cold = cold_state_db_path(root)
+    assert existing_state_db_path(root, state) is None
+    assert state_db_exists(root, state) is False
+    _write_active(root, state)
+    assert mirror_cold_state(root, state) == cold
+    assert existing_state_db_path(root, state) == active
+    assert state_db_exists(root, state) is True
+    # Active loss: helpers report the cold copy.
+    for child in active.parent.iterdir():
+        if child.is_dir():
+            import shutil
+            shutil.rmtree(child)
+        else:
+            child.unlink()
+    active.parent.rmdir()
+    assert existing_state_db_path(root, state) == cold
+    assert state_db_exists(root, state) is True
+    # Zero-byte active counts as absent, so the cold copy is reported/used.
+    active.parent.mkdir(parents=True, exist_ok=True)
+    active.write_bytes(b"")
+    assert existing_state_db_path(root, state) == cold
+    assert state_db_exists(root, state) is True
+    # Without relocation the default DB is the cold path itself.
+    assert existing_state_db_path(root, None) == cold
+
+
+def test_read_only_falls_back_to_cold_copy_without_creating_active_state(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "music"
+    root.mkdir()
+    state = tmp_path / "host-state"
+    _write_active(root, state, "cold-only-value")
+    cold = mirror_cold_state(root, state)
+    assert cold is not None
+    cold_bytes = cold.read_bytes()
+    import shutil
+    shutil.rmtree(state)  # simulate a fresh host / lost working state
+    with StateStore.open(root, read_only=True, state_dir=state) as ro:
+        assert ro.in_memory is True
+        assert ro.is_new is False
+        assert ro.db_path == cold
+        assert ro.get_meta("marker") == "cold-only-value"
+    assert not state.exists()  # read-only created neither active dir nor DB
+    assert cold.read_bytes() == cold_bytes
+    assert not (root / ".ytm-sync" / "locks").exists()
+
+
+def test_writable_open_bootstraps_missing_active_db_from_cold_copy(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "music"
+    root.mkdir()
+    state = tmp_path / "host-state"
+    _write_active(root, state, "survives-in-cold")
+    cold = mirror_cold_state(root, state)
+    assert cold is not None
+    cold_bytes = cold.read_bytes()
+    import shutil
+    shutil.rmtree(state)
+    assert bootstrap_active_from_cold(root, state) is not None
+    active = state_db_path(root, state)
+    assert active.is_file() and active.read_bytes() == cold_bytes
+    # The normal open then sees the restored state as existing.
+    with StateStore.open(root, state_dir=state) as store:
+        assert store.is_new is False
+        assert store.db_path == active
+        assert store.get_meta("marker") == "survives-in-cold"
+        store.set_meta("marker", "updated-after-restore")
+    assert mirror_cold_state(root, state) == cold
+    with StateStore.open(root, read_only=True) as from_cold:
+        assert from_cold.get_meta("marker") == "updated-after-restore"
+    # Nothing further to bootstrap once the active DB exists.
+    assert bootstrap_active_from_cold(root, state) is None
+
+
+def test_zero_byte_active_is_bootstrapped_from_valid_cold_copy(tmp_path: Path) -> None:
+    root = tmp_path / "music"
+    root.mkdir()
+    state = tmp_path / "host-state"
+    _write_active(root, state, "cold-value")
+    cold = mirror_cold_state(root, state)
+    assert cold is not None
+    active = state_db_path(root, state)
+    active.write_bytes(b"")  # interrupted/failed initialisation left an empty file
+    with StateStore.open(root, state_dir=state) as store:
+        assert store.is_new is False
+        assert store.get_meta("marker") == "cold-value"
+        store.set_meta("marker", "recovered")
+    assert mirror_cold_state(root, state) == cold
+    with StateStore.open(root, read_only=True) as from_cold:
+        assert from_cold.get_meta("marker") == "recovered"
+
+
+def test_corrupt_or_non_sqlite_cold_copy_fails_clearly(tmp_path: Path) -> None:
+    root = tmp_path / "music"
+    root.mkdir()
+    state = tmp_path / "host-state"
+    cold = cold_state_db_path(root)
+    cold.parent.mkdir(parents=True)
+    cold.write_bytes(b"this is not a sqlite database")
+    with pytest.raises(StateError, match="not a SQLite database"):
+        bootstrap_active_from_cold(root, state)
+    assert not state.exists()  # nothing was created/copied
+    with pytest.raises(StateError):
+        StateStore.open(root, state_dir=state)
+    assert not state_db_path(root, state).exists()
+
+
+def test_cold_copy_with_nonempty_wal_fails_closed_for_bootstrap_and_readonly(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "music"
+    root.mkdir()
+    state = tmp_path / "host-state"
+    _write_active(root, state, "value")
+    cold = mirror_cold_state(root, state)
+    assert cold is not None
+    Path(str(cold) + "-wal").write_bytes(b"nonempty-wal-marker")
+    import shutil
+    shutil.rmtree(state)
+    with pytest.raises(StateError, match="non-empty WAL sidecar"):
+        bootstrap_active_from_cold(root, state)
+    assert not state.exists()
+    with pytest.raises(StateError, match="non-empty WAL sidecar"):
+        StateStore.open(root, read_only=True, state_dir=state)
+    # The cold files were not modified/deleted by the failed attempts.
+    assert Path(str(cold) + "-wal").read_bytes() == b"nonempty-wal-marker"
+    assert cold.is_file()
+
+
+def test_mirror_failure_is_reported_and_leaves_active_untouched(tmp_path: Path) -> None:
+    root = tmp_path / "music"
+    root.mkdir()
+    state = tmp_path / "host-state"
+    _write_active(root, state, "active-still-good")
+    # Make the in-library cold destination impossible to create (a file where
+    # the .ytm-sync directory should be).
+    (root / ".ytm-sync").write_text("blocker", encoding="utf-8")
+    with pytest.raises(StateError, match="cannot create cold state directory"):
+        mirror_cold_state(root, state)
+    # Active remains complete and usable; no temp artifacts leaked.
+    with StateStore.open(root, read_only=True, state_dir=state) as ro:
+        assert ro.get_meta("marker") == "active-still-good"
+    assert sorted(p.name for p in root.iterdir()) == [".ytm-sync"]

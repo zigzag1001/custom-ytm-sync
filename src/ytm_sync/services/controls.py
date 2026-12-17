@@ -59,7 +59,7 @@ from ..models import (
     WorkKind,
     WorkStatus,
 )
-from ..state_paths import state_db_path
+from ..state_copies import mirror_cold_state, state_db_exists
 from ..timeutil import to_iso, utc_now
 from . import playlists as playlists_service
 from .reporting import (
@@ -1001,7 +1001,7 @@ def run_control(
 
     audio_info = actual_adapters.audio_info or read_audio_info
     try:
-        return _run_control_inner(
+        result = _run_control_inner(
             settings,
             result,
             client=client,
@@ -1020,7 +1020,25 @@ def run_control(
         result.exit_code = combine_exit_codes([result.exit_code, EXIT_CONTROL_FAILURE])
         _notify_control_error(settings, actual_adapters, result, message)
         result.finished_at = clock()
-        return result
+    # A completed (or partially completed) mutating command mirrors each
+    # root's active DB into the in-library cold copy, including when a
+    # deletion/worker error was reported above.
+    if not settings.read_only and settings.state_dir is not None and not result.skipped_reason:
+        for root in settings.roots:
+            if not root.exists() or not root.is_dir():
+                continue
+            try:
+                mirror_cold_state(root, settings.state_dir)
+            except Exception as exc:
+                message = _redact(
+                    settings,
+                    f"{root}: cold state backup failed: {type(exc).__name__}: {exc}",
+                )
+                result.errors.append(message)
+                result.exit_code = combine_exit_codes(
+                    [result.exit_code, EXIT_ROOT_FAILURE]
+                )
+    return result
 
 
 def _notify_control_error(
@@ -1275,9 +1293,12 @@ def _run_control_inner(
         seen_root_keys: set[str] = set()
         for root in settings.roots:
             key = os.path.normcase(str(root))
-            state_db = state_db_path(root, settings.state_dir)
             has_candidates = key in candidates_by_root
-            has_pending_db = root.exists() and root.is_dir() and state_db.exists()
+            has_pending_db = (
+                root.exists()
+                and root.is_dir()
+                and state_db_exists(root, settings.state_dir)
+            )
             if (has_candidates or has_pending_db) and key not in seen_root_keys:
                 seen_root_keys.add(key)
                 roots_to_process.append(root)

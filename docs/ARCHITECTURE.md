@@ -23,6 +23,7 @@ src/ytm_sync/
     fs.py              WriteGate, atomic/no-clobber file helpers, ReadOnlyAuditGuard
     state.py           SQLite StateStore (per-root state.sqlite3; relocatable)
   state_paths.py       per-root DB/lock layout: default .ytm-sync/ or YTM_SYNC_STATE_DIR/<root-key>/
+  state_copies.py      cold in-library DB mirror (online backup), bootstrap from cold, existing-DB resolution
     legacy.py          read-only downloaded.txt parser
     ytmusic.py         yt-dlp flat inspection + single-pass download (staging)
     audio.py           ffmpeg Opus encode, mutagen tag/read/validate
@@ -294,23 +295,49 @@ in-memory copy only** before validation; `is_new=False` and `legacy_imported`
 comes from the copied meta.  Newer-than-supported schemas are rejected.  With
 no/empty DB: fresh `:memory:` + schema, `is_new=True`.  Schema version is 2.
 
-**Relocatable state (`YTM_SYNC_STATE_DIR` / `Settings.state_dir`).**  By
-default the DB is `<root>/.ytm-sync/state.sqlite3` and advisory locks are
+**Active state on local host storage + cold copy in the library
+(`YTM_SYNC_STATE_DIR` / `Settings.state_dir`).**  By default (state_dir unset)
+the DB is `<root>/.ytm-sync/state.sqlite3` and advisory locks are
 `<root>/.ytm-sync/locks/{job,control}.lock`.  When `state_dir` is set,
-`state_paths.py` maps each root to `<state_dir>/<root-key>/state.sqlite3` and
-`.../locks/`, where `<root-key>` is the first 16 hex chars of SHA-256 of the
-case-normalized resolved root path.  The library root, logs, runs, playlists,
-staging and trash stay in the library.  `sync`, `control`, `inventory` and
-`requeue` pass `settings.state_dir` to `StateStore.open` and `RootJobLock`;
-inventory reports the relocated `state_path`/`state_existed_on_disk`, and
-control's pending-cleanup root scan checks the relocated DB.  Read-only opens
-of a missing relocated DB stay in-memory and create nothing.  WAL-init
-SQLite errors report the step (e.g. `while trying to enable WAL journal mode`)
-plus an actionable `database is locked` hint covering concurrent processes and
-filesystems without SQLite WAL/locking support.  Docker/Compose mounts the
-`ytm-sync-state` named volume at `/var/lib/ytm-sync` and sets
-`YTM_SYNC_STATE_DIR` there; the image pre-creates that directory owned by UID
-1000.
+`state_paths.py` maps each root's **active** DB to
+`<state_dir>/<root-key>/state.sqlite3` and locks to `.../locks/`, where
+`<root-key>` is the first 16 hex chars of SHA-256 of the case-normalized
+resolved root path.  The library root, logs, runs, playlists, staging and
+trash stay in the library.  Only the active DB is a live SQLite database.
+
+`state_copies.py` maintains a **cold copy** at the fixed in-library path
+`<root>/.ytm-sync/state.sqlite3` (no root key): `mirror_cold_state(root,
+state_dir)` uses SQLite's online backup API from a read-only connection to the
+active DB into a temporary file in `<root>/.ytm-sync/`, fsyncs, atomically
+replaces the cold file, removes stale cold `-wal`/`-shm`/`-journal` sidecars
+and fsyncs the directory.  The active DB is never modified.  After each
+mutating operation `run_sync` mirrors per root (unless the root was skipped),
+`run_control` mirrors all configured roots after its inner work (including
+unhandled-error capture), and `run_requeue` mirrors at the end; mirror failures
+are appended as errors and force a nonzero exit (root failure for sync/control,
+partial for requeue) while the active DB stays intact.  `StateStore.close()`
+does not mirror implicitly; the service/CLI command boundary owns it.
+
+When a writable `StateStore` opens and the active DB is missing/empty but the
+cold copy exists, `bootstrap_active_from_cold` validates the cold header/WAL
+state and copies cold bytes to the active path (temp + fsync + atomic replace,
+clearing stale active sidecars) before opening.  A cold copy with a non-empty
+`-wal` or a non-SQLite cold file fails closed with a clear `StateError`.
+Read-only `StateStore` opens use the active DB when present, otherwise
+snapshot the cold copy in memory without creating anything.  Inventory's
+`state_path`/`state_existed_on_disk` and control's pending-cleanup root scan
+use `existing_state_db_path`/`state_db_exists` (active else cold).  The active
+DB is authoritative whenever it exists; restoring an older library/cold copy
+over an existing active DB requires clearing the active key dir (documented).
+
+WAL-init SQLite errors report the step (e.g. `while trying to enable WAL
+journal mode`) plus an actionable `database is locked` hint covering
+concurrent processes and filesystems without SQLite WAL/locking support.
+Docker/Compose bind-mounts the host project's `./state` directory at
+`/var/lib/ytm-sync` and sets `YTM_SYNC_STATE_DIR` there; the image pre-creates
+that directory owned by UID 1000, and `forcron.sh` creates/chowns the host
+`state/` directory.  Cold copies inside the library carry state for backup and
+moving without rekeying; a fresh/moved active directory bootstraps from them.
 
 Tables (all timestamps ISO UTC text, nullable fields explicit; FKs ON):
 

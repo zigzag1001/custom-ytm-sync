@@ -37,8 +37,9 @@ def test_single_compose_file_defines_provider_and_worker_services() -> None:
     assert "./.env:/app/.env:ro" in volumes
     assert any(v.endswith(":/music") for v in volumes)
     assert any(v.endswith(":/emma_music") for v in volumes)
-    assert "ytm-sync-state:/var/lib/ytm-sync" in volumes
-    assert data["volumes"] == {"ytm-sync-state": None}
+    # Working state lives on a host bind directory, not a named Docker volume.
+    assert "./state:/var/lib/ytm-sync" in volumes
+    assert "volumes" not in data
 
 
 def test_per_job_compose_overlays_and_duplicate_cron_helpers_are_gone() -> None:

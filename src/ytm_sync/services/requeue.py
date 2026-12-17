@@ -20,6 +20,7 @@ from ..config import Settings
 from ..errors import ReadOnlyViolation, StateError
 from ..exit_codes import EXIT_OK, EXIT_PARTIAL_FAILURE, EXIT_READ_ONLY_REFUSED
 from ..models import ItemState, WorkKind
+from ..state_copies import mirror_cold_state
 from ..timeutil import utc_now
 
 
@@ -213,6 +214,19 @@ def run_requeue(
             if lock is not None and lock.held:
                 lock.release()
 
+    if settings.state_dir is not None:
+        for root in settings.roots:
+            if not root.exists() or not root.is_dir():
+                continue
+            try:
+                mirror_cold_state(root, settings.state_dir)
+            except Exception as exc:
+                any_problem = True
+                result.errors.append(
+                    settings.redact(
+                        f"{root}: cold state backup failed: {type(exc).__name__}: {exc}"
+                    )
+                )
     result.exit_code = EXIT_PARTIAL_FAILURE if any_problem else EXIT_OK
     return result
 

@@ -42,6 +42,7 @@ from ..domain.state_machine import (
     plan_track,
 )
 from ..errors import LockError, ReadOnlyViolation, StateError
+from ..exit_codes import EXIT_ROOT_FAILURE
 from ..models import (
     AUDIO_EXTENSIONS,
     DEFAULT_LIBRARY_ID,
@@ -56,6 +57,7 @@ from ..models import (
     SourceRecord,
 )
 from ..state_paths import state_db_path
+from ..state_copies import mirror_cold_state
 from ..timeutil import format_local_timestamp, to_iso, utc_now
 from . import maintenance as maintenance_service
 from . import playlists as playlists_service
@@ -1565,16 +1567,36 @@ def run_sync(
     for root in settings.roots:
         if progress is not None:
             progress(f"Processing root {root} ...")
-        root_results.append(
-            _run_root(
-                settings,
-                root,
-                run_id=actual_run_id,
-                adapters=actual_adapters,
-                clock=clock,
-                trigger_only=trigger_only,
-            )
+        root_result = _run_root(
+            settings,
+            root,
+            run_id=actual_run_id,
+            adapters=actual_adapters,
+            clock=clock,
+            trigger_only=trigger_only,
         )
+        # Mirror the working DB into the library's cold copy once this root's
+        # operations are complete.  Skipped roots (lock busy / no pending
+        # trigger / missing root) were not mutated by this run and are left
+        # alone.  Partial/maintenance failures still mirror whatever committed
+        # state the active DB holds; only a mirror failure is a root error.
+        if (
+            not settings.read_only
+            and settings.state_dir is not None
+            and not root_result.skipped_reason
+            and root.exists()
+            and root.is_dir()
+        ):
+            try:
+                mirror_cold_state(root, settings.state_dir)
+            except Exception as exc:
+                root_result.errors.append(
+                    _redact(settings, f"cold state backup failed: {exc}")
+                )
+                root_result.exit_code = combine_exit_codes(
+                    [root_result.exit_code, EXIT_ROOT_FAILURE]
+                )
+        root_results.append(root_result)
     return SyncRunResult(
         run_id=actual_run_id,
         started_at=started,

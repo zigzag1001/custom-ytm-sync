@@ -70,6 +70,7 @@ from ..models import (
     WorkStatus,
 )
 from ..state_paths import state_db_path
+from ..state_copies import bootstrap_active_from_cold
 from ..timeutil import ensure_utc, parse_iso, to_iso, utc_now
 from .fs import CONTROL_DIR, normalize_relative_path
 
@@ -781,14 +782,25 @@ class StateStore:
             raise
 
     def _open(self) -> None:
-        db_path = state_db_path(self.root, self.state_dir)
-        db_exists_nonempty = self._inspect_db_file(db_path)
-        wal_nonempty = self._wal_nonempty(db_path)
-
+        active_path = state_db_path(self.root, self.state_dir)
+        cold_path = state_db_path(self.root, None)
+        mirror = self.state_dir is not None and active_path != cold_path
         if self.read_only:
-            self._open_readonly(db_path, db_exists_nonempty, wal_nonempty)
+            # Read-only uses the active DB when present, otherwise the
+            # in-library cold copy (without bootstrapping/writing anything).
+            source_path = active_path
+            exists = self._inspect_db_file(source_path)
+            if not exists and mirror and self._inspect_db_file(cold_path):
+                source_path = cold_path
+                exists = True
+            wal_nonempty = self._wal_nonempty(source_path) if exists else False
+            self._open_readonly(source_path, exists, wal_nonempty)
             return
-        self._open_readwrite(db_path, db_exists_nonempty)
+        if mirror:
+            # Fresh host state / moved library: seed the working DB from the
+            # cold copy inside the library before opening it read-write.
+            bootstrap_active_from_cold(self.root, self.state_dir)
+        self._open_readwrite(active_path, self._inspect_db_file(active_path))
 
     def _open_readonly(self, db_path: Path, db_exists_nonempty: bool, wal_nonempty: bool) -> None:
         if wal_nonempty:

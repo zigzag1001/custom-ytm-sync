@@ -147,12 +147,16 @@ dependency of `run`). The worker runs as UID/GID `1000:1000`, mounts
 `./src`/`.env` and the music libraries, and uses the shared external
 `caddy_network`. See the Compose file for the host mount paths.
 
-The worker also mounts the named volume **`ytm-sync-state`** at
-`/var/lib/ytm-sync` and sets `YTM_SYNC_STATE_DIR=/var/lib/ytm-sync`: each
-root's SQLite state and job locks live on that local Docker volume, **not** on
+The worker also bind-mounts the host project's **`./state`** directory at
+`/var/lib/ytm-sync` (`YTM_SYNC_STATE_DIR=/var/lib/ytm-sync`): each root's
+active SQLite DB and job locks live there, on local host storage, **not** on
 the music bind mounts. This avoids `database is locked` failures caused by
-SQLite WAL on SMB/NFS/mergerfs/FUSE-backed storage. Logs, run records,
-playlists, staging and trash remain under the library roots.
+SQLite WAL on SMB/NFS/mergerfs/FUSE-backed storage. A **cold copy** of each
+root's DB is maintained inside the library at `<root>/.ytm-sync/state.sqlite3`
+and updated whenever a mutating command finishes, so library backups carry
+state and a moved/restored library bootstraps the active DB automatically.
+Logs, run records, playlists, staging and trash remain under the library
+roots. `forcron.sh` creates/chowns `./state` before each run.
 
 For host cron, [`forcron.sh`](forcron.sh) takes the job name as its argument:
 
@@ -162,209 +166,240 @@ For host cron, [`forcron.sh`](forcron.sh) takes the job name as its argument:
 */5 * * * * /home/debian/mele_config/containers/custom-ytm-sync/forcron.sh control
 ```
 
-### State database location and `database is locked`
+### State: working copy on the host, cold copy in the library
 
-By default (bare-metal runs) a root keeps its state at
-`<root>/.ytm-sync/state.sqlite3` and advisory locks at
-`<root>/.ytm-sync/locks/`. Set `YTM_SYNC_STATE_DIR` to a directory on a local
-filesystem to relocate both:
+Each root has **two copies** of its state:
 
-```text
-<state_dir>/<root-key>/state.sqlite3
-<state_dir>/<root-key>/locks/{job,control}.lock
-```
+| Copy | Location | Role |
+| --- | --- | --- |
+| **Active / working** | Host local bind directory: `./state` next to the Compose file → `/var/lib/ytm-sync` (per-root `<root-key>/state.sqlite3` + `locks/`) | The only live SQLite DB. WAL, transactions and advisory locks all operate here, on a normal local host filesystem. |
+| **Cold** | Inside the library: `<root>/.ytm-sync/state.sqlite3` (fixed path, no key) | A standalone, consistent SQLite snapshot with no `-wal`/`-shm`/locks. It travels with the library and is used automatically to restore the active DB when the active copy is missing. |
 
-`<root-key>` is the first 16 hex characters of the SHA-256 of the root's
-resolved, case-normalized absolute path. The Docker image defaults
-`YTM_SYNC_STATE_DIR` to `/var/lib/ytm-sync`, the Compose file mounts the
-`ytm-sync-state` named volume there, and the directory is pre-created owned by
-the worker UID. `sync`, `control`, `inventory` and `requeue` all honour
-`YTM_SYNC_STATE_DIR`; use the same value (or the same Compose stack) for every
-command so they see the same database and locks. Library roots, logs, run
-records, playlists, staging and trash stay in the library. Read-only commands
-never create the state directory or database.
+Why this split: SQLite WAL needs reliable shared-memory/locking, which
+SMB/NFS/mergerfs/FUSE-backed music storage may not provide (the cause of the
+first live run's `database is locked`). The active DB therefore stays on local
+host storage, while the durable cold copy is just an ordinary file inside the
+library. Writing the cold copy uses SQLite's online backup API to a temporary
+file in `<root>/.ytm-sync/`, `fsync`, and an atomic rename — SQLite never runs
+directly on the cold file in normal operation.
 
-**If a writable run fails with** `StateError: cannot initialise state
-database ... database is locked` (the message now names the step, e.g.
-`while trying to enable WAL journal mode`, and includes this hint):
+**Lifecycle**
 
-1. **Another process holds the database.** Make sure no other `ytm-sync sync`,
-   `control` or `requeue` is running (`docker ps`, `ps aux | grep ytm-sync`).
-   Overlapping runs are normally excluded by the root job lock, but a stale
-   lock from a live process on an unreliable filesystem or an external SQLite
-   client can still hold the DB.
-2. **The filesystem does not support SQLite WAL/locking.** This is common when
-   the state DB sits on SMB/NFS, mergerfs/FUSE, or some bind/overlay mounts.
-   Move state and locks to a local disk:
-   - **Docker/Compose:** pull this version, rebuild (`docker compose build
-     ytm-sync`) and run via Compose. The new `ytm-sync-state` named volume and
-     `YTM_SYNC_STATE_DIR=/var/lib/ytm-sync` are applied automatically.
-   - **Bare metal:** `YTM_SYNC_STATE_DIR=/var/lib/ytm-sync` (a writable local
-     directory owned by the run user).
-   Then retry the writable run.
-3. A failed first attempt may have left an empty/locked
-   `<root>/.ytm-sync/state.sqlite3` and `locks/` on the library mount. Once no
-   `ytm-sync` process is running and the relocated state is in use, those old
-   root-local files are ignored and can be removed manually; they contain no
-   history because initialisation failed.
+- **After every mutating command**, once its operations for a root are done,
+  ytm-sync mirrors the active DB into the cold copy:
+  - `sync`: after each root's pass finishes (including passes that report
+    track/maintenance failures), unless the root was skipped (job lock busy,
+    no pending trigger, missing root);
+  - `control`: after all deletion/cleanup/queue/worker work completes (and
+    after an unhandled error, to capture what was committed);
+  - `requeue`: after processing all roots.
+  The online backup includes data still in the active WAL, so the cold copy is
+  complete even if the active connection has not been closed/checkpointed.
+- **Mirror failure** (e.g. library read-only or full): the active DB is
+  untouched; the command reports `cold state backup failed: ...` and exits
+  nonzero for that root/command. The next successful mutating command retries
+  the mirror. The cold copy may then be one command behind until it succeeds.
+- **Active DB missing/empty** (fresh host, lost `./state`, moved library,
+  changed container root path): the next **writable** open bootstraps the
+  active DB from the cold copy, creating `<state_dir>/<root-key>/state.sqlite3`
+  automatically. No manual rekeying is needed. A cold copy with a non-empty
+  `-wal` sidecar or a non-SQLite file fails closed with a clear error rather
+  than being silently misused.
+- **Read-only commands** (`inventory`, `--read-only sync/control`) use the
+  active DB when it exists, otherwise snapshot the cold copy in memory. They
+  never create the host state directory, never bootstrap the active DB, and
+  never modify the cold copy.
+- **Active is authoritative whenever it exists.** The cold copy can be behind
+  only by operations after the last completed mirror (e.g. if the process is
+  killed mid-command). A crash leaves the active WAL recoverable by SQLite on
+  the next run; if the host state directory is *also* lost, the cold copy
+  restores the state as of the last completed root/command. For the freshest
+  possible backup, stop jobs and copy both the library (which includes the
+  cold copies) and the host `./state` directory.
+- `inventory` reports `state_path`/`state_existed_on_disk` for the active DB
+  when present, otherwise for the cold copy. `control`'s pending-cleanup scan
+  treats a root as having state when either the active or cold DB exists, so
+  cleanup retries also work after a cold-only restore.
 
-The rewrite's first live attempt hit exactly this error on `/music` and
-`/emma_music`; the Compose named-state-volume setup above is the fix. If you
-already have a **working** root-local state database from an earlier run and
-switch to a relocated state directory, stop all jobs and move/copy each
-`<root>/.ytm-sync/state.sqlite3` (idle, no non-empty `-wal`) to
-`<state_dir>/<root-key>/state.sqlite3` before the next run; otherwise the
-relocated location starts as new state and re-imports legacy `downloaded.txt`
-only (losing tombstones/failure history). Root keys can be printed with
-`docker compose run --rm --entrypoint python ytm-sync -c "from ytm_sync.state_paths import root_key; print(root_key('/music'))"`.
+**Docker / Compose setup**
+
+- `docker-compose.yml` bind-mounts `./state:/var/lib/ytm-sync` and sets
+  `YTM_SYNC_STATE_DIR=/var/lib/ytm-sync`. The image pre-creates
+  `/var/lib/ytm-sync` owned by UID/GID `1000:1000` and defaults the env there.
+- `forcron.sh` runs `sudo mkdir -p` and `sudo chown 1000:1000` on the project
+  `state/` directory before invoking Compose. The checkout ships
+  `state/.gitkeep` so `./state` already exists; if the checkout is owned by
+  the deploy user (UID 1000, matching the worker), manual `docker compose run`
+  works immediately. Otherwise fix ownership once (or run `./forcron.sh sync`
+  once):
+  ```bash
+  sudo chown 1000:1000 state   # next to docker-compose.yml
+  ```
+  If `state/` was removed and Docker auto-created a root-owned directory, the
+  same `chown` fixes it.
+- Working copies for `/music` and `/emma_music` are
+  `state/d47414a78375815e/state.sqlite3` and
+  `state/693bfd5042f6c27f/state.sqlite3`; locks are in the matching `locks/`
+  directories. The cold copies are
+  `/mnt/omv/storage/music/audio/org/.ytm-sync/state.sqlite3` and
+  `/mnt/omv/storage/users/emma/music/.ytm-sync/state.sqlite3`.
+- `YTM_SYNC_STATE_DIR` is also honoured for bare-metal runs. With it unset,
+  the active DB is the in-library `<root>/.ytm-sync/state.sqlite3`; there is no
+  separate cold copy because the single DB already travels with the library.
+
+**Troubleshooting `database is locked` / cold-copy errors**
+
+The active DB should now always be on the host's local `./state` bind
+directory. If a writable run still fails during initialisation, the error
+names the step and includes a hint:
+
+1. **Another process holds the active DB.** Check `docker ps -a` /
+   `ps aux | grep ytm-sync`; overlapping ytm-sync commands are normally
+   excluded by the root job lock, but an external SQLite client or an old
+   process could still hold it. Stop it and retry.
+2. **The state directory is not writable by the container.** Check
+   `ls -ld state` (owner must be UID 1000); `sudo chown 1000:1000 state`, or
+   let `forcron.sh` do it. The hint also mentions `YTM_SYNC_STATE_DIR`.
+3. **A failed first attempt left a stale active DB.** Stop jobs and remove the
+   root's active key directory under `state/` (or the whole `state/` if you
+   have no working state); the next writable run starts fresh or bootstraps
+   from a valid cold copy.
+4. **Cold-copy errors** (`cold state backup failed`, `cold state copy ... is
+   not a SQLite database`, `non-empty WAL sidecar`): a failed/older attempt
+   may have left a bad `<root>/.ytm-sync/state.sqlite3` (or sidecars). With no
+   process running, remove that stale cold file/sidecars; the active DB is
+   authoritative and the next successful command rewrites the cold copy. A
+   read-only command with no active DB and no valid cold copy treats state as
+   new/in-memory (it never writes).
+
+The first live attempt failed before any state existed; its partial
+`<root>/.ytm-sync/state.sqlite3` (if any) is at the cold-copy path now. Empty
+files are ignored; if a non-empty invalid/old file makes the new run complain,
+remove `<root>/.ytm-sync/state.sqlite3*` after confirming no process is
+running.
 
 ### Backup, restore, and moving the library
 
-The library files and the SQLite state are **two separate things** and both
-matter:
+Because the cold DB copy lives **inside each library root**, a normal library
+backup now includes the state needed to restore it — no volume archive or
+rekeying.
 
-- **Library roots** (`/mnt/omv/storage/music/audio/org/` → `/music`,
-  `/mnt/omv/storage/users/emma/music/` → `/emma_music`): audio, cover images,
-  `playlists/`, `current.log`/`last.log`, `urls.txt`, legacy `downloaded.txt`,
-  `.ytm-sync/runs/` run records, staging (idle) and `.ytm-sync/trash/`
-  quarantined deletion files.
-- **State databases** (Docker: the project-scoped named volume
-  `…_ytm-sync-state`, mounted at `/var/lib/ytm-sync`):
-  `<root-key>/state.sqlite3` per root plus empty advisory `locks/`. For this
-  deployment the container roots are `/music` and `/emma_music`, so the keys
-  are `d47414a78375815e` and `693bfd5042f6c27f`:
-  `/var/lib/ytm-sync/d47414a78375815e/state.sqlite3` and
-  `/var/lib/ytm-sync/693bfd5042f6c27f/state.sqlite3`.
+What a complete backup contains:
 
-Why back up the DBs too: a fresh DB only re-imports legacy `downloaded.txt`
-and reconciles/adopts tagged files. It loses `del` tombstones (deleted tracks
-still in a subscribed playlist could be downloaded again), `requeue` intent,
-unavailable/retry/local-failure history, pending control cleanup/triggers,
-source snapshots, and the ReplayGain ledger/directory index (causing a fresh
-baseline scan). The library backup restores the audio; the state volume
-restores what ytm-sync knows about it. Back up `.env` (credentials) separately
-and securely; it is not in the state volume.
+- Library roots: audio, cover images, `playlists/`, `current.log`/`last.log`,
+  `urls.txt`, legacy `downloaded.txt`, `.ytm-sync/runs/` run records,
+  `.ytm-sync/trash/` quarantined deletions, and the cold copy
+  **`.ytm-sync/state.sqlite3`**.
+- Optional: the host working directory `./state` (latest active DBs + locks).
+  The cold copies are current for every completed root/command; copying
+  `./state` as well preserves the very latest committed state if you back up
+  between/after crashes and want zero gap. Stop jobs first so both are
+  consistent.
+- Configuration/secrets: `docker-compose.yml`, `.env` (never commit it).
+- The cold DBs hold tombstones (`del`), `requeue` intent, unavailable/failure
+  history, source snapshots, pending control work, and the ReplayGain
+  ledger/index. Without them a fresh DB only re-imports legacy
+  `downloaded.txt`, so deleted tracks still in a playlist could reappear and
+  ReplayGain would start a new baseline. Back up the whole root including
+  hidden `.ytm-sync/`.
 
-#### Quiesce first
+#### Backup (quiesce first)
 
-`StateStore.close()` checkpoints the WAL after every successful/clean command,
-so an idle `state.sqlite3` is complete. Before copying, ensure **no**
-`ytm-sync sync`, `control`, `requeue` or backup/restore helper is running:
-temporarily disable cron (`forcron.sh`) or run between schedules; check
-`docker ps` and `docker volume ls`. Do not tar the volume while a job is
-writing. The empty `locks/*.lock` files may be included; they are advisory and
-harmless after restore.
-
-#### Back up (Docker/Compose)
-
-Set `BACKUP_DIR` to a host directory you want the archive in (created below),
-then run from the Compose directory:
+Each command mirrors its cold copies at the end. Before copying, ensure no
+`ytm-sync` `sync`, `control`, `requeue` or helper container is running
+(disable cron temporarily or run between schedules); check `docker ps`.
 
 ```bash
 export BACKUP_DIR=/mnt/omv/storage/backups
 sudo mkdir -p "$BACKUP_DIR"
 
-# 1) State databases + locks: tar the named volume via the worker image/Compose
-#    (--no-deps skips bgutil; -u 0:0 lets root read the volume and write the
-#    archive; the archive entries keep UID 1000 ownership).
-docker compose run --rm --no-deps -u 0:0 --entrypoint sh \
-  -v "$BACKUP_DIR:/backup" ytm-sync \
-  -c 'tar -C /var/lib/ytm-sync -czf /backup/ytm-sync-state-$(date +%Y%m%d-%H%M%S).tar.gz .'
+# Library roots, including hidden .ytm-sync/ (cold DBs, runs, trash).
+# rsync -aH is fine on local ext4/XFS; omit -A/-X on SMB/NFS/FUSE mounts.
+sudo rsync -aH /mnt/omv/storage/music/audio/org/ "$BACKUP_DIR/library-music/"
+sudo rsync -aH /mnt/omv/storage/users/emma/music/ "$BACKUP_DIR/library-emma_music/"
 
-# 2) Library roots (includes hidden .ytm-sync/runs, trash, playlists, logs).
-#    rsync -aH is fine on local ext4/XFS; avoid -A/-X on SMB/NFS/FUSE mounts.
-sudo rsync -aH /mnt/omv/storage/music/audio/org/ \
-  "$BACKUP_DIR/library-music/"
-sudo rsync -aH /mnt/omv/storage/users/emma/music/ \
-  "$BACKUP_DIR/library-emma_music/"
+# Optional: latest working DBs/locks (not required for restore; see above).
+sudo rsync -aH /home/debian/mele_config/containers/custom-ytm-sync/state/   "$BACKUP_DIR/host-state/"
 
-# 3) Configuration/secrets (store securely; not in the state archive)
+# Config/secrets separately and securely.
 cp docker-compose.yml "$BACKUP_DIR/"
-sudo cp .env "$BACKUP_DIR/env.backup"   # contains Navidrome/ntfy credentials
+sudo cp .env "$BACKUP_DIR/env.backup"
 ```
 
-The state archive is typically tiny (tens of KB to a few MB). To inspect it:
-`tar -tzf "$BACKUP_DIR"/ytm-sync-state-*.tar.gz`.
+`rsync -a` includes `.ytm-sync/state.sqlite3`; if you use `tar`, archive the
+entire root including dotfiles. Restoring just the cold DB is sufficient to
+recover state on a fresh host or after clearing `./state`; it contains the
+state as of the last completed command. The cold copy is a single file (no
+`-wal`/`-shm`), so ordinary file backup is safe.
 
-For **bare-metal** runs:
+#### Restore
 
-- Without `YTM_SYNC_STATE_DIR`, each DB is `<root>/.ytm-sync/state.sqlite3`
-  inside the library; copying the root tree with `rsync -a`/`tar` backs up both
-  library and state together.
-- With `YTM_SYNC_STATE_DIR`, also copy `<state_dir>/` (the per-root `<key>/`
-  directories); the library roots alone will not contain the DBs.
+Stop cron/containers first. Restore the library roots to the host paths
+mounted as `/music` and `/emma_music` with `rsync`/`tar`, preserving hidden
+`.ytm-sync/`.
 
-#### Restore (Docker/Compose)
-
-Restore **both** the library roots and the state volume from the same backup
-point. Stop cron/no worker containers first.
-
-```bash
-export BACKUP_DIR=/mnt/omv/storage/backups
-ARCHIVE="$BACKUP_DIR/ytm-sync-state-YYYYMMDD-HHMMSS.tar.gz"   # pick your file
-ARCHIVE_NAME="$(basename "$ARCHIVE")"
-
-# 1) Restore library files with rsync/tar to the host paths mounted into
-#    /music and /emma_music (preserve relative layout; keep hidden .ytm-sync).
-
-# 2) Restore the state volume. The worker volume is created/mounted
-#    automatically by compose run; clear it first so no stale root DB survives.
-docker compose run --rm --no-deps -u 0:0 --entrypoint sh \
-  -v "$BACKUP_DIR:/backup:ro" ytm-sync \
-  -c "find /var/lib/ytm-sync -mindepth 1 -maxdepth 1 -exec rm -rf {} + && tar -C /var/lib/ytm-sync -xzf /backup/$ARCHIVE_NAME"
-
-# 3) Verify read-only before any writable run (inventory is always read-only;
-#    sync --read-only plans against the restored DB and never writes).
-docker compose run --rm ytm-sync inventory
-docker compose run --rm ytm-sync --read-only sync
-```
-
-`inventory` should report `state: existing state database (in-memory
-snapshot)` and the restored item counts; a read-only sync shows existing
-tracks as already present/up to date. Then re-enable cron. If the volume had
-never been created, `compose run` creates it (owned by UID 1000 from the image
-directory) before the root restore step.
+- **Fresh host, new deployment, or cleared `./state`:** nothing else is needed
+  for state. `./state` is bootstrapped from each root's cold copy on the first
+  writable run. You can verify immediately in read-only mode (it reads the
+  cold copies without creating `./state`):
+  ```bash
+  docker compose run --rm ytm-sync inventory
+  docker compose run --rm ytm-sync --read-only sync
+  docker compose run --rm ytm-sync sync     # writable: bootstraps active DBs, writes cold copies
+  ```
+  `inventory` should show `state: existing state database (in-memory snapshot)`
+  with the restored counts. If you also backed up `host-state/`, you may copy
+  it into the project `state/` directory before starting (ownership UID 1000)
+  to restore the active copies directly; ensure it matches the library backup
+  point.
+- **Existing host with an active `./state` directory:** the active DB is
+  authoritative, so an older restored cold copy will *not* override it. To
+  restore state from the library backup, stop jobs and remove the root's
+  active key directory (or the whole `./state`), then run a writable command so
+  it bootstraps from the restored cold copy. For example, for `/music`:
+  `sudo rm -rf state/d47414a78375815e` (and `state/693bfd5042f6c27f` for
+  `/emma_music`). Remove `./state` entirely if restoring all roots. Never do
+  this while a job is running.
+- Locks under `./state/<key>/locks/` are empty advisory files; stale ones are
+  harmless, and clearing `./state` recreates them.
 
 #### Moving the library
 
-The database key is derived from the **container root path** (`/music`,
-`/emma_music`), not from the host directory behind it.
-
-- **Host storage moves, container targets stay `/music` and `/emma_music`:**
-  back up as above, move the files on the host, update the host side of the
-  bind mounts in `docker-compose.yml` (and any path mapping that changed), and
-  restore the state volume. **No rekeying is needed** — DB paths are
-  library-relative and match.
+- **Host storage moves; container roots stay `/music` and `/emma_music`:**
+  move the host directories, update the host-side bind sources in
+  `docker-compose.yml`, and keep/copy the project `state/` (or let a fresh
+  one bootstrap from the cold copies). Since the cold DBs are inside the moved
+  roots, the library backup alone is sufficient. No rekeying is needed.
 - **Container mount targets or `OUTPUT_DIRS` change** (e.g. `/music` →
-  `/srv/music`): the key changes. Compute the new keys inside the image:
+  `/srv/music`): move/restore the library with its `.ytm-sync/state.sqlite3`
+  cold copies. With an empty/new `./state` (or removed old key dir), the first
+  writable run performs the new root-key lookup, finds no active DB, and
+  bootstraps from the cold copy automatically — no manual hash rename. If the
+  host `./state` from the old paths is still present, its old key directories
+  are simply unused and can be deleted; or remove the whole `./state` to force
+  bootstrap for all roots. Update `OUTPUT_DIRS`, Compose bind targets and
+  `NAVI_PATH_MAP` (Navidrome-reported remote paths must map to the new local
+  roots). Cold DB paths are library-relative, and playlists use `../` relative
+  paths, so keep the internal root layout intact.
   ```bash
-  docker compose run --rm --no-deps --entrypoint python ytm-sync -c \
-    "from ytm_sync.state_paths import root_key; print(root_key('/srv/music'))"
+  docker compose run --rm ytm-sync inventory          # reads active or cold
+  docker compose run --rm ytm-sync --read-only sync   # verify plan
+  docker compose run --rm ytm-sync sync               # bootstrap active, mirror cold
   ```
-  After restoring the state archive, rename each key directory inside the
-  volume (or extract the archive under the new key):
-  ```bash
-  docker compose run --rm --no-deps -u 0:0 --entrypoint sh ytm-sync -c \
-    'mv /var/lib/ytm-sync/<old-key> /var/lib/ytm-sync/<new-key>'
-  ```
-  Update `OUTPUT_DIRS`, the Compose bind targets, and `NAVI_PATH_MAP` (the
-  remote paths Navidrome reports must still map to the new local roots). Also
-  re-check `urls.txt`/playlists; playlists use library-relative `../` paths, so
-  the internal layout should stay the same. Verify with `inventory` and
-  `--read-only sync` as above.
-- **Bare metal without `YTM_SYNC_STATE_DIR`:** the DB moves with the root; no
-  rekey. With `YTM_SYNC_STATE_DIR`, move `<state_dir>/<old-key>` to
-  `<state_dir>/<new-key>` if the absolute root path changes.
-- If you only want to *test* a moved library without touching the original
-  state, use a fresh `YTM_SYNC_STATE_DIR`/volume and run `inventory` or
-  `--read-only sync` first; a fresh DB only reads/reports, no writes in
-  read-only mode.
+- **Bare metal:** without `YTM_SYNC_STATE_DIR` the single DB lives in
+  `<root>/.ytm-sync/` and moves with the root automatically. With
+  `YTM_SYNC_STATE_DIR`, the same active/cold scheme applies: back up the
+  library (cold copies included); a fresh/empty state directory bootstraps
+  from cold automatically; if reusing an old state directory after changing
+  root paths, the new key bootstraps from cold and old keys are ignored.
 
-This backup/restore/rekey flow was exercised in the built image: volume tar →
-restore into a fresh named volume → read-only sync found the restored ledger
-at the same container path; mounting the copied root at a new container path
-changed the key (state not found); renaming `<old-key>` → `<new-key>` in the
-volume made the read-only run find it again (`ReplayGain up to date`).
+This cold-copy flow was exercised in the built image: a writable run created
+the active DB under host `state/` and a standalone cold copy under the root's
+`.ytm-sync/`; deleting the host state and running read-only `inventory` /
+`sync` read the cold copy without creating active state; a writable run
+bootstrapped active state from the cold copy and refreshed it; mounting the
+root at a new container path with fresh state bootstrapped from the cold copy
+without any rekey.
 
 ## Commands
 
@@ -408,13 +443,17 @@ preserved: `OUTPUT_DIRS`, `MUSICBRAINZ_CONTACT`, `YTDL_NO_MUSICBRAINZ`,
 Key settings:
 
 - `OUTPUT_DIRS`: ordered whitespace-separated library roots. Each root owns
-  its state DB and locks (under `<root>/.ytm-sync/` by default, or relocated by
-  `YTM_SYNC_STATE_DIR`), logs (`current.log`, `last.log`), playlists
-  (`playlists/`), optional `urls.txt`, staging/work, trash and run records.
-- `YTM_SYNC_STATE_DIR`: optional local directory to hold per-root
-  `state.sqlite3` and advisory locks instead of `<root>/.ytm-sync/`; see
-  [State database location and `database is locked`](#state-database-location-and-database-is-locked).
-  Compose sets it to `/var/lib/ytm-sync` on the `ytm-sync-state` named volume.
+  its state (active DB + locks under `YTM_SYNC_STATE_DIR`, cold copy at
+  `<root>/.ytm-sync/state.sqlite3`), logs (`current.log`, `last.log`),
+  playlists (`playlists/`), optional `urls.txt`, staging/work, trash and run
+  records.
+- `YTM_SYNC_STATE_DIR`: optional local directory for the **active** working
+  `state.sqlite3` and advisory locks; a cold copy is mirrored into the library
+  after each mutating command and is used to bootstrap a missing active DB.
+  See [State: working copy on the host, cold copy in the library](#state-working-copy-on-the-host-cold-copy-in-the-library).
+  Compose sets it to `/var/lib/ytm-sync` and bind-mounts the host project's
+  `./state` there; unset for bare metal keeps the single DB at
+  `<root>/.ytm-sync/state.sqlite3`.
 - `urls.txt` per root: one URL per line; blank lines and lines starting with `#`
   are ignored. A root without `urls.txt` skips downloads but still runs
   reconciliation, playlist regeneration, ReplayGain and integrity checks.
@@ -836,20 +875,27 @@ Navidrome (guest, GET-only):
   `fast` (zero calls) and then detected immediately with
   `YTM_SYNC_REPLAYGAIN_DISCOVERY=safe`, which force-rescanned only that file
   without `-S` and rewrote its ReplayGain tags.
-- relocated state on the Docker named volume (the fix for the live
-  `database is locked` first run): a fresh container using the worker image's
-  default `YTM_SYNC_STATE_DIR=/var/lib/ytm-sync` with a named volume there
-  completed a writable run on a real Opus in a bind-mounted library. The
-  relocated volume contained `<key>/state.sqlite3` and `<key>/locks/job.lock`
-  owned by `ytm:ytm`, while `<library>/.ytm-sync/` contained only `runs/` and
-  no state DB or locks. A second, fresh container running read-only `sync`
-  read the relocated ledger (`ReplayGain up to date`), reported planned
-  log/run writes, made zero rsgain calls, and left all 7 tree entries
-  identical (SHA-256/size/mtime). A fresh container running `inventory`
-  reported `state: existing state database (in-memory snapshot)` from the
-  relocated volume. The actual SMB/NFS/mergerfs `database is locked` condition
-  from the live host was not reproduced in this environment; the lock
-  diagnostic hint and relocation mechanism were exercised as above.
+- active-on-host-bind + cold-in-library state (the simplification of the
+  `database is locked` fix): a fresh container with a host bind at
+  `/var/lib/ytm-sync` completed a writable run on a real Opus in a mounted
+  library. The host bind held `<key>/state.sqlite3` + `<key>/locks/job.lock`;
+  the library's `.ytm-sync/` held `runs/` **and the cold copy
+  `state.sqlite3`** with no `-wal`/`-shm`/`-journal` and no locks. Both active
+  and cold passed `PRAGMA quick_check` and carried the same legacy-import
+  meta. A read-only fresh container with active state present left the library
+  tree byte/mtime-identical and reported `ReplayGain up to date` with zero
+  rsgain calls. The active host directory was then removed and the library
+  (including its cold copy) mounted at a **new** container path `/verify/moved/lib`
+  with a fresh empty host bind: read-only `sync` reported the restored ledger
+  up to date and `inventory` reported `state: existing state database
+  (in-memory snapshot)` while the new host directory remained empty (0
+  entries) and the cold copy hash was unchanged; a writable run then
+  bootstrapped active state under the new root key, logged
+  `ReplayGain up to date`, and refreshed the cold copy — no rekey or named
+  volume involved. The actual SMB/NFS/mergerfs `database is locked` condition
+  from the live host was not reproduced in this environment; the working copy
+  is now always a host-local bind directory, and the lock diagnostic hint is
+  in place.
 
 Not verified live here: a real Navidrome `del`/`spoticheck` mutation
 (deliberately not exercised against the host's production playlists;
@@ -870,19 +916,27 @@ environment; Docker/rsgain checks used a temporary mounted root).
   on the next writable run (the `replaygain_files` ledger is added; all prior
   data is preserved). Read-only runs of a v1 DB upgrade only their in-memory
   snapshot and leave the on-disk v1 file untouched until a writable run.
-- **State location / Docker volume:** the Compose worker now keeps SQLite
-  state and locks on the `ytm-sync-state` named volume at
-  `/var/lib/ytm-sync` (and the image defaults `YTM_SYNC_STATE_DIR` there), not
-  on the library mounts. On a fresh deployment, or after the first failed
-  initialisation described above, the first writable run creates state there
-  and imports legacy `downloaded.txt`; root-local `.ytm-sync/state.sqlite3`
-  files from failed attempts are ignored. `docker compose down` keeps the
-  volume; `docker compose down -v` deletes it (including tombstones/failure
-  history), so back it up or avoid `-v`. Bare-metal runs keep the old
-  `<root>/.ytm-sync/` location unless `YTM_SYNC_STATE_DIR` is set. If an
-  earlier run already has a working root-local DB and you switch locations,
-  copy it into `<state_dir>/<root-key>/` first (see the state-location
-  section above).
+- **State location (active host bind + cold library copy):** the Compose
+  worker keeps the active SQLite DB and locks on the host project's `./state`
+  directory (bind-mounted at `/var/lib/ytm-sync`; image defaults
+  `YTM_SYNC_STATE_DIR` there), not on the music mounts. After each mutating
+  command it writes a standalone cold copy into the library at
+  `<root>/.ytm-sync/state.sqlite3`. On a fresh deployment, or after the first
+  failed initialisation, the first writable run creates active state (or
+  bootstraps from a valid cold copy) and imports legacy `downloaded.txt`;
+  empty/stale files from failed attempts are ignored or reported clearly and
+  can be removed. Bare-metal runs without `YTM_SYNC_STATE_DIR` keep the single
+  in-library DB. **Migrating from the earlier named-volume layout:** that
+  volume's active DBs were not mirrored to cold copies. Before switching,
+  either copy each `<volume>/<root-key>/state.sqlite3` into the new host
+  `./state/<same-key>/` directory (same root-key for `/music` and
+  `/emma_music`), or let the new layout start fresh and import
+  `downloaded.txt`. If an earlier run already wrote a clean root-local
+  `<root>/.ytm-sync/state.sqlite3` (no non-empty `-wal`), it is already at the
+  cold path and will be bootstrapped automatically. The old
+  `ytm-sync-state` named volume can be removed once you no longer need it
+  (`docker volume rm <project>_ytm-sync-state`); nothing in the new layout
+  uses it.
 - **ReplayGain:** the default is now incremental. The first pass after upgrading
   establishes the ledger by passing existing audio to rsgain with `-S` (files
   already carrying ReplayGain are skipped by rsgain; untagged files are tagged);

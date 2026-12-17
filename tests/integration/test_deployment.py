@@ -92,20 +92,20 @@ def test_one_compose_file_defines_provider_and_single_worker(repo_root: Path) ->
     volumes = [str(v) for v in worker.get("volumes", [])]
     assert "./src:/app/src:ro" in volumes
     assert "./.env:/app/.env:ro" in volumes
-    assert "ytm-sync-state:/var/lib/ytm-sync" in volumes
+    # The working state dir is a HOST BIND inside the project (./state), not a
+    # Docker named volume; each root's cold copy lives in its library instead.
+    assert "./state:/var/lib/ytm-sync" in volumes
     assert any(":/music" in v for v in volumes)
     assert any(":/emma_music" in v for v in volumes)
+    compose_text = _read(repo_root, "docker-compose.yml")
+    assert "ytm-sync-state" not in compose_text
+    assert "named volume" not in compose_text.lower()
 
     networks = data.get("networks", {})
     assert "caddy_network" in networks
     assert networks["caddy_network"].get("external") is True
-    named_volumes = data.get("volumes", {})
-    assert isinstance(named_volumes, dict)
-    assert "ytm-sync-state" in named_volumes
-    # The named state volume must not accidentally be declared external-only or
-    # bound to a library path; Compose manages it on the local Docker filesystem.
-    state_volume = named_volumes["ytm-sync-state"] or {}
-    assert not state_volume.get("external")
+    # No top-level named volumes remain in the single Compose file.
+    assert "volumes" not in data
 
     # No second worker/service variant (e.g. a separate cron service) exists.
     worker_like = [
@@ -145,11 +145,24 @@ def test_compose_and_docs_have_no_references_to_removed_cron_overlays(repo_root:
     assert "forcron.sh" in readme
     assert "docker-compose.yml" in readme
     assert "bgutil-provider" in readme and "caddy_network" in readme
+    # Docs describe the host bind + in-library cold copy, not the old named volume.
+    assert "./state" in readme
+    assert "cold copy" in readme.lower()
+    assert "<root>/.ytm-sync/state.sqlite3" in readme
+    assert "bind-mounts" in readme.lower() or "bind mount" in readme.lower()
+    # The old named volume may only be mentioned as something to clean up, never
+    # as the architecture (no "named volume ytm-sync-state at /var/lib/ytm-sync").
+    for line in readme.splitlines():
+        if "ytm-sync-state" in line:
+            assert "can be removed" in line or "docker volume rm" in line or "old" in line.lower(), line
 
     env_example = _read(repo_root, ".env.example")
     assert "YTM_SYNC_REPLAYGAIN_MODE" in env_example
     assert "YTM_SYNC_REPLAYGAIN_BATCH_SIZE" in env_example
     assert "YTM_SYNC_STATE_DIR" in env_example
+    assert "ytm-sync-state" not in env_example
+    assert "./state" in env_example
+    assert "cold copy" in env_example.lower()
 
 
 # ---------------------------------------------------------------------------
@@ -182,6 +195,15 @@ def test_forcron_is_the_only_helper_and_passes_sync_or_control_to_the_worker(
     # One Compose file, one ytm-sync service; the chosen subcommand is passed as
     # the service command rather than hard-coded per helper.
     assert "sudo docker compose" in script
+    # Host bind state dir: created next to the compose file (override supported)
+    # and chowned to the worker UID before the single compose run line.
+    assert "YTM_SYNC_HOST_STATE_DIR" in script
+    assert 'COMPOSE_DIR="$(cd "$(dirname "$COMPOSE_FILE")" && pwd -P)"' in script
+    assert 'STATE_HOST_DIR="${YTM_SYNC_HOST_STATE_DIR:-$COMPOSE_DIR/state}"' in script
+    assert 'sudo mkdir -p "$STATE_HOST_DIR"' in script
+    assert 'sudo chown 1000:1000 "$STATE_HOST_DIR"' in script
+    assert script.index('sudo mkdir -p "$STATE_HOST_DIR"') < script.index("sudo docker compose")
+    assert script.index('sudo chown 1000:1000 "$STATE_HOST_DIR"') < script.index("sudo docker compose")
     assert re.search(r'-f\s+"\$COMPOSE_FILE"', script), script
     assert re.search(r"run\s+--rm\s+ytm-sync\s+\"\$COMMAND\"", script), script
     assert "YTM_SYNC_COMPOSE_FILE" in script

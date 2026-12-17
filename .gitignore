@@ -6,3 +6,5 @@ __pycache__/
 pytest-of-*/
 *.egg-info/
 .pytest_cache/
+state/*
+!state/.gitkeep

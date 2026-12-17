@@ -102,6 +102,7 @@ from ..config import Settings
 from ..domain.state_machine import PlannedAction, plan_track
 from ..errors import LegacyArchiveError, StateError
 from ..exit_codes import EXIT_OK, EXIT_ROOT_FAILURE
+from ..state_copies import existing_state_db_path
 from ..state_paths import state_db_path
 from ..models import (
     ARTWORK_SOURCE_NONE,
@@ -1066,7 +1067,11 @@ def _build_root_inventory(
 ) -> RootInventory:
     root_path = Path(root)
     archive_path = root_path / ARCHIVE_FILENAME
-    state_path = state_db_path(root_path, settings.state_dir)
+    # Read-only/inventory uses the active DB when present, else the cold copy
+    # inside the library.  Report whichever source actually exists.
+    state_path = existing_state_db_path(root_path, settings.state_dir) or state_db_path(
+        root_path, settings.state_dir
+    )
 
     if not root_path.exists():
         return _error_root(
@@ -1478,7 +1483,9 @@ def build_inventory(
             )
         except Exception as exc:
             archive_path = root_path / ARCHIVE_FILENAME
-            state_path = state_db_path(root_path, settings.state_dir)
+            state_path = existing_state_db_path(
+                root_path, settings.state_dir
+            ) or state_db_path(root_path, settings.state_dir)
             if isinstance(exc, (StateError, LegacyArchiveError, OSError)):
                 message = str(exc) or type(exc).__name__
             else:

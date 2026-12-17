@@ -33,11 +33,11 @@ RUN curl -fsSL https://deno.land/install.sh | DENO_INSTALL=/usr/local sh
 RUN groupadd --gid 1000 ytm \
     && useradd --uid 1000 --gid 1000 --create-home --home-dir /home/ytm --shell /usr/sbin/nologin ytm
 
-# SQLite state + advisory locks live on a local, persistent directory by
-# default (Compose mounts the named volume ytm-sync-state here).  Keeping
-# state.sqlite3 off the library mount avoids SQLite WAL/locking failures on
-# SMB/NFS/mergerfs/FUSE-backed music storage.  Pre-create it owned by the
-# worker so an empty named volume inherits the right ownership.
+# Working SQLite state + advisory locks live on a local directory.  Compose
+# bind-mounts the host project's ./state directory here; the cold copy of each
+# DB is written inside the library root.  Keeping the active DB off the music
+# mount avoids SQLite WAL/locking failures on SMB/NFS/mergerfs/FUSE storage.
+# Pre-create the path owned by the worker for standalone `docker run` use.
 RUN install -d -o ytm -g ytm -m 0750 /var/lib/ytm-sync
 
 # ---------------------------------------------------------------------------
