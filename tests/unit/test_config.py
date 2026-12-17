@@ -316,6 +316,80 @@ def test_retry_and_tool_settings_validation(tmp_path: Path) -> None:
     assert parse_settings({"OUTPUT_DIRS": str(tmp_path)}).tools.replaygain_batch_size == 50
     assert parse_settings({"YTM_SYNC_REPLAYGAIN_MODE": "OFF"}).tools.replaygain_mode == "off"
     assert parse_settings({"YTM_SYNC_REPLAYGAIN_MODE": "full-force"}).tools.replaygain_mode == "full-force"
+
+
+def test_essentia_settings_defaults_match_manual_tagger_run(tmp_path: Path) -> None:
+    s = parse_settings({"OUTPUT_DIRS": str(tmp_path)})
+    e = s.essentia
+    assert e.enabled is False
+    assert e.script == "" and e.python == "" and e.model_dir == ""
+    assert e.genres == 5
+    assert e.genre_threshold == 10.0
+    assert e.mood_threshold == 0.5
+    assert e.genre_format == "parent_child"
+    assert e.overwrite is True
+    assert e.timeout == 300.0
+    assert e.max_duration == 300
+
+
+def test_essentia_settings_env_overrides(tmp_path: Path) -> None:
+    s = parse_settings(
+        {
+            "OUTPUT_DIRS": str(tmp_path),
+            "YTM_SYNC_ESSENTIA_ENABLED": "1",
+            "YTM_SYNC_ESSENTIA_SCRIPT": "/opt/tagger/tag_music.py",
+            "YTM_SYNC_ESSENTIA_PYTHON": "/opt/tagger/venv/bin/python",
+            "YTM_SYNC_ESSENTIA_MODEL_DIR": "/opt/models",
+            "YTM_SYNC_ESSENTIA_GENRES": "8",
+            "YTM_SYNC_ESSENTIA_GENRE_THRESHOLD": "12.5",
+            "YTM_SYNC_ESSENTIA_MOOD_THRESHOLD": "1.25",
+            "YTM_SYNC_ESSENTIA_GENRE_FORMAT": "CHILD_ONLY",
+            "YTM_SYNC_ESSENTIA_OVERWRITE": "0",
+            "YTM_SYNC_ESSENTIA_TIMEOUT": "420",
+            "YTM_SYNC_ESSENTIA_MAX_DURATION": "0",
+        }
+    )
+    e = s.essentia
+    assert e.enabled is True
+    assert e.script == "/opt/tagger/tag_music.py"
+    assert e.python == "/opt/tagger/venv/bin/python"
+    assert e.model_dir == "/opt/models"
+    assert e.genres == 8
+    assert e.genre_threshold == 12.5
+    assert e.mood_threshold == 1.25
+    assert e.genre_format == "child_only"
+    assert e.overwrite is False
+    assert e.timeout == 420.0
+    assert e.max_duration == 0
+    assert parse_settings(
+        {"OUTPUT_DIRS": str(tmp_path), "YTM_SYNC_ESSENTIA_ENABLED": "0"}
+    ).essentia.enabled is False
+
+
+@pytest.mark.parametrize(
+    ("name", "value", "needle"),
+    [
+        ("YTM_SYNC_ESSENTIA_ENABLED", "loud", "YTM_SYNC_ESSENTIA_ENABLED"),
+        ("YTM_SYNC_ESSENTIA_GENRES", "0", "YTM_SYNC_ESSENTIA_GENRES"),
+        ("YTM_SYNC_ESSENTIA_GENRES", "11", "YTM_SYNC_ESSENTIA_GENRES"),
+        ("YTM_SYNC_ESSENTIA_GENRES", "five", "YTM_SYNC_ESSENTIA_GENRES"),
+        ("YTM_SYNC_ESSENTIA_GENRE_THRESHOLD", "-1", "YTM_SYNC_ESSENTIA_GENRE_THRESHOLD"),
+        ("YTM_SYNC_ESSENTIA_GENRE_THRESHOLD", "101", "YTM_SYNC_ESSENTIA_GENRE_THRESHOLD"),
+        ("YTM_SYNC_ESSENTIA_MOOD_THRESHOLD", "101", "YTM_SYNC_ESSENTIA_MOOD_THRESHOLD"),
+        ("YTM_SYNC_ESSENTIA_GENRE_FORMAT", "parent", "YTM_SYNC_ESSENTIA_GENRE_FORMAT"),
+        ("YTM_SYNC_ESSENTIA_OVERWRITE", "maybe", "YTM_SYNC_ESSENTIA_OVERWRITE"),
+        ("YTM_SYNC_ESSENTIA_TIMEOUT", "9", "YTM_SYNC_ESSENTIA_TIMEOUT"),
+        ("YTM_SYNC_ESSENTIA_TIMEOUT", "7201", "YTM_SYNC_ESSENTIA_TIMEOUT"),
+        ("YTM_SYNC_ESSENTIA_MAX_DURATION", "-1", "YTM_SYNC_ESSENTIA_MAX_DURATION"),
+        ("YTM_SYNC_ESSENTIA_MAX_DURATION", "3601", "YTM_SYNC_ESSENTIA_MAX_DURATION"),
+    ],
+)
+def test_essentia_settings_validation(
+    tmp_path: Path, name: str, value: str, needle: str
+) -> None:
+    with pytest.raises(ConfigError) as excinfo:
+        parse_settings({"OUTPUT_DIRS": str(tmp_path), name: value})
+    assert needle in str(excinfo.value)
     defaults = parse_settings({"OUTPUT_DIRS": str(tmp_path)})
     assert defaults.tools.replaygain_discovery == "fast"
     assert defaults.tools.replaygain_audit_hours == 24.0

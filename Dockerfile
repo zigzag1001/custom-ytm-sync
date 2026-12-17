@@ -10,6 +10,7 @@ FROM python:3.12-slim
 # System dependencies
 #   ffmpeg     — audio extraction / Opus transcode
 #   rsgain     — ReplayGain tagging
+#   wget       — fetches Essentia models at image build time
 #   curl/unzip — used to install Deno (JS runtime for yt-dlp EJS challenges)
 #   ca-certificates — HTTPS requests
 # ---------------------------------------------------------------------------
@@ -18,6 +19,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         curl \
         unzip \
         rsgain \
+        wget \
         ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
@@ -45,8 +47,25 @@ RUN install -d -o ytm -g ytm -m 0750 /var/lib/ytm-sync
 # ---------------------------------------------------------------------------
 WORKDIR /app
 COPY pyproject.toml README.md ./
+
+# Essentia CPU models (~87MB): Discogs-400 genre + MTG-Jamendo mood classifiers
+# and the Discogs-Effnet embedding model.  Downloaded in its own layer so
+# ordinary source edits do not re-download them.  essentia-tensorflow's CPU
+# wheel is installed below; no CUDA/GPU is required.
+COPY src/ytm_sync/vendor/essentia_tagger/download_models.sh /tmp/download_models.sh
+RUN sed -i 's/\r$//' /tmp/download_models.sh \
+    && HOME=/app bash /tmp/download_models.sh \
+    && rm -f /tmp/download_models.sh \
+    && test -f /app/essentia_models/discogs-effnet-bs64-1.pb \
+    && test -f /app/essentia_models/genre_discogs400-discogs-effnet-1.pb \
+    && test -f /app/essentia_models/mtg_jamendo_moodtheme-discogs-effnet-1.pb
+
 COPY src ./src
-RUN pip install --no-cache-dir .
+# Essentia CPU tagger: the vendored fork (tag_music.py) runs as a subprocess,
+# never imported into ytm-sync.  essentia-tensorflow==2.1b6.dev1389 is the
+# CPU-only Python 3.12 manylinux wheel.
+RUN pip install --no-cache-dir . \
+    && pip install --no-cache-dir 'essentia-tensorflow==2.1b6.dev1389'
 
 # The compose files mount ./src over /app/src so deployed code is the checkout;
 # PYTHONPATH makes the mounted source take precedence over the image copy.
@@ -54,7 +73,10 @@ ENV PYTHONPATH=/app/src \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     HOME=/home/ytm \
-    YTM_SYNC_STATE_DIR=/var/lib/ytm-sync
+    YTM_SYNC_STATE_DIR=/var/lib/ytm-sync \
+    YTM_SYNC_ESSENTIA_ENABLED=1 \
+    YTM_SYNC_ESSENTIA_MODEL_DIR=/app/essentia_models \
+    TF_CPP_MIN_LOG_LEVEL=3
 
 # ---------------------------------------------------------------------------
 # Runtime

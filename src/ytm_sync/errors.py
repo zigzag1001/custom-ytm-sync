@@ -30,3 +30,12 @@ class ReadOnlyViolation(PermissionError):
 
 class LegacyArchiveError(YtmSyncError):
     """A legacy ``downloaded.txt`` could not be read safely."""
+
+
+class EssentiaTaggingError(YtmSyncError):
+    """Content tagging of a newly encoded track failed.
+
+    Raised before the track is published.  The sync treats it as a retryable
+    per-track failure so an untagged file is never committed as READY and the
+    track is tried again on a later pass.
+    """

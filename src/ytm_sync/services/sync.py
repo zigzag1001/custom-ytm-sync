@@ -41,7 +41,7 @@ from ..domain.state_machine import (
     compute_next_retry,
     plan_track,
 )
-from ..errors import LockError, ReadOnlyViolation, StateError
+from ..errors import EssentiaTaggingError, LockError, ReadOnlyViolation, StateError
 from ..exit_codes import EXIT_ROOT_FAILURE
 from ..models import (
     AUDIO_EXTENSIONS,
@@ -108,6 +108,10 @@ class SyncAdapters:
     encoder: Callable[..., None] | None = None
     tagger: Callable[..., None] | None = None
     audio_info: Callable[[Path], Any] | None = None
+    #: Optional content tagger invoked on the staged Opus before publish.
+    #: ``EssentiaTagger`` in production; tests inject a fake.  ``None`` (or
+    #: YTM_SYNC_ESSENTIA_ENABLED=0) leaves the pipeline unchanged.
+    essentia: Any | None = None
     sleep: Callable[[float], None] = time.sleep
     random: Callable[[], float] = _random.random
 
@@ -117,6 +121,7 @@ def default_adapters(settings: Settings) -> SyncAdapters:
 
     from .. import __version__
     from ..adapters.artwork import ArtworkResolver
+    from ..adapters.essentia import EssentiaTagger
     from ..adapters.musicbrainz import MusicBrainzClient
     from ..adapters.notifier import NtfyNotifier
     from ..adapters.rsgain import RsgainAdapter
@@ -138,6 +143,11 @@ def default_adapters(settings: Settings) -> SyncAdapters:
         artwork_resolver=ArtworkResolver(
             timeout=settings.http_timeout,
             user_agent=user_agent,
+        ),
+        essentia=(
+            EssentiaTagger(settings.essentia)
+            if settings.essentia.enabled
+            else None
         ),
     )
 
@@ -861,6 +871,54 @@ def _execute_planned(
             )
         except ReadOnlyViolation:
             raise
+        except EssentiaTaggingError as exc:
+            # Optional Essentia content tagging failed on the staged Opus
+            # before anything was published.  Record a retryable failure (not
+            # LOCAL_FAILURE, which would need an explicit requeue) so the
+            # track is downloaded/tagged again after the normal backoff; no
+            # untagged audio reaches the library.
+            safe = _redact(settings, str(exc))
+            total_attempts = previous_attempts + 1
+            now_fail = clock()
+            next_retry = compute_next_retry(
+                now_fail,
+                total_attempts,
+                base_seconds=settings.retry.base_seconds,
+                max_seconds=settings.retry.max_seconds,
+                jitter=settings.retry.jitter,
+                random_value=adapters.random(),
+            )
+            try:
+                store.record_retryable_failure(
+                    planned.video_id,
+                    category=str(FailureCategory.TRANSIENT),
+                    message=safe,
+                    attempt_count=total_attempts,
+                    next_retry_at=next_retry,
+                    now=now_fail,
+                )
+            except Exception as state_exc:
+                result.errors.append(
+                    _redact(
+                        settings,
+                        f"{planned.video_id}: could not record Essentia tagging failure: {state_exc}",
+                    )
+                )
+            delay = max(0.0, (next_retry - now_fail).total_seconds())
+            logger.warning(
+                "Essentia tagging failed for %s [%s]; track was not published and "
+                "will be retried after %.0fs: %s",
+                planned.title or planned.video_id,
+                planned.video_id,
+                delay,
+                safe,
+            )
+            return outcome(
+                OutcomeKind.RETRYABLE_FAILURE,
+                reason=f"Essentia tagging failed: {safe}",
+                category="transient",
+                attempts=total_attempts,
+            )
         except Exception as exc:
             return record_local_failure(str(exc))
         logger.info(
@@ -1013,6 +1071,7 @@ def _process_root_locked(
         tagger=adapters.tagger,
         artwork_resolver=adapters.artwork_resolver,
         audio_info=adapters.audio_info,
+        essentia_tagger=getattr(adapters, "essentia", None),
         ffmpeg_bin=settings.tools.ffmpeg,
         ffmpeg_timeout=settings.tools.ffmpeg_timeout,
         http_timeout=settings.http_timeout,

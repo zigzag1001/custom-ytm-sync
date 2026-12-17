@@ -16,7 +16,7 @@ from typing import Callable, Any
 from ..adapters.fs import WriteGate
 from ..adapters.state import StateStore
 from ..domain import naming
-from ..errors import ReadOnlyViolation
+from ..errors import EssentiaTaggingError, ReadOnlyViolation
 from ..models import (
     ARTWORK_SOURCE_NONE,
     AudioInfo,
@@ -89,6 +89,7 @@ class PublishService:
         tagger: Callable[..., None] | None = None,
         artwork_resolver: Any | None = None,
         audio_info: Callable[[Path], AudioInfo] | None = None,
+        essentia_tagger: Any | None = None,
         ffmpeg_bin: str = "ffmpeg",
         ffmpeg_timeout: float = 180.0,
         http_timeout: float = 15.0,
@@ -113,6 +114,9 @@ class PublishService:
         self.tagger = tagger
         self.artwork_resolver = artwork_resolver
         self.audio_info = audio_info
+        # Optional content classifier (Essentia CPU) run on the staged Opus
+        # after base tags and before the atomic publish.  None disables it.
+        self.essentia_tagger = essentia_tagger
         self.ffmpeg_bin = ffmpeg_bin
         self.ffmpeg_timeout = ffmpeg_timeout
 
@@ -366,6 +370,33 @@ class PublishService:
                 "Reusing existing complete file for %s: %s", video_id, relative_path
             )
             return PublishResult(local_file, relative_path, existing_file_reused=True)
+
+        # 4b. Optional Essentia CPU content tagging of the *staged* Opus.
+        #     It runs after base metadata/artwork tagging and before the
+        #     write-ahead journal / atomic publish, so the published inode
+        #     already contains the final GENRE/MOOD/ESSENTIA_* tags.  The
+        #     recorded size/mtime, playlists and ReplayGain ledger therefore
+        #     all see the final file, and no post-publish in-place rewrite is
+        #     needed.  Staged-only: existing reused files are never touched.
+        if self.essentia_tagger is not None:
+            logger.debug(
+                "Running Essentia CPU tagging on staged Opus for %s before publish",
+                video_id,
+            )
+            self.essentia_tagger.tag(
+                encoded,
+                root=self.root,
+                video_id=video_id,
+                title=metadata.title,
+            )
+            tagged_info = self.audio_info(encoded)
+            if not tagged_info.readable or tagged_info.youtube_id != video_id:
+                raise EssentiaTaggingError(
+                    "staged Opus failed validation after Essentia tagging for "
+                    f"{video_id} (readable={tagged_info.readable}, "
+                    f"embedded id={tagged_info.youtube_id!r})"
+                )
+            logger.debug("Post-Essentia validation passed for %s", video_id)
 
         logger.info(
             "Publishing %s -> %s (journaled, no-clobber)%s",

@@ -117,7 +117,9 @@ the state database (`<root>/.ytm-sync/state.sqlite3`, or the relocated
 ## Install
 
 Python 3.12 is required. Runtime tools: `ffmpeg`, `rsgain`, and (recommended for
-yt-dlp EJS challenges) `deno`. The Docker image includes all of them.
+yt-dlp EJS challenges) `deno`. The Docker image includes all of them plus the
+CPU Essentia tagger and its models (see
+[Essentia CPU genre and mood tagging](#essentia-cpu-genre-and-mood-tagging-new-tracks)).
 
 ```bash
 python -m venv .venv
@@ -136,6 +138,15 @@ docker compose build ytm-sync
 docker compose run --rm ytm-sync sync       # downloader / maintenance pass
 docker compose run --rm ytm-sync control    # Navidrome spoticheck/del job
 ```
+
+The first `docker compose build ytm-sync` also installs the CPU-only
+`essentia-tensorflow` wheel (~292 MB) and downloads the Essentia genre/mood
+models (~87 MB from `essentia.upf.edu`), so it needs network access and takes
+longer than before. No GPU, CUDA driver or NVIDIA toolkit is required. The
+image enables Essentia tagging of new tracks by default (`YTM_SYNC_ESSENTIA_ENABLED=1`);
+set `YTM_SYNC_ESSENTIA_ENABLED = 0` in `.env` to turn it off. The models are
+cached in their own image layer, so normal source rebuilds do not re-download
+them.
 
 There is **one** [`docker-compose.yml`](docker-compose.yml) for both the
 `bgutil-provider` and a single `ytm-sync` worker service. Both scheduled jobs
@@ -666,6 +677,16 @@ Key settings:
   whole-root check with `-S`; `ytm-sync sync --force-replaygain` forces a
   one-off whole-root rewrite without `-S`. See
   [Incremental ReplayGain](#incremental-replaygain).
+- Essentia CPU content tagging: `YTM_SYNC_ESSENTIA_ENABLED` (default `0` in
+  bare-metal settings; the Docker image sets `1`), `YTM_SYNC_ESSENTIA_GENRES`
+  (default 5), `YTM_SYNC_ESSENTIA_GENRE_THRESHOLD` (default 10 percent),
+  `YTM_SYNC_ESSENTIA_MOOD_THRESHOLD` (default 0.5 percent),
+  `YTM_SYNC_ESSENTIA_GENRE_FORMAT` (default `parent_child`),
+  `YTM_SYNC_ESSENTIA_OVERWRITE` (default `1`), `YTM_SYNC_ESSENTIA_TIMEOUT`
+  (default 300s per track), `YTM_SYNC_ESSENTIA_MAX_DURATION` (default 300s;
+  0 = full track), `YTM_SYNC_ESSENTIA_MODEL_DIR`, `YTM_SYNC_ESSENTIA_SCRIPT`,
+  `YTM_SYNC_ESSENTIA_PYTHON`. See
+  [Essentia CPU genre and mood tagging](#essentia-cpu-genre-and-mood-tagging-new-tracks).
 
 Secrets are never placed in `repr(settings)` or structured run records. Log and
 error strings pass through redaction for password/salt/token values (at least 4
@@ -708,21 +729,28 @@ work):
    optional MusicBrainz enrichment; ffmpeg encodes a high-quality Opus;
    artwork is fetched (Cover Art Archive for a confident release, else the
    YouTube thumbnail center-cropped square JPEG); all metadata/artwork are
-   embedded and validated in staging; a write-ahead journal is recorded; the
-   file is atomically published without overwriting another/unknown file; only
-   then is `ready` + the authoritative path committed in one transaction.
-   Transient errors get bounded per-run attempts with exponential backoff and
-   jitter; persistent failure records `retryable_failure` + `next_retry_at` and
-   attempt count. Local errors (disk/tag/encode/publish) record `local_failure`
-   and are not sent through YouTube retry logic. Permanent errors record
-   `unavailable` with a reason and are not retried every run.
+   embedded and validated in staging; when Essentia tagging is enabled, the
+   staged Opus is then content-tagged in CPU mode (`GENRE`, `MOOD`,
+   `ESSENTIA_GENRE`, `ESSENTIA_MOOD`) and validated again; a write-ahead
+   journal is recorded; the file is atomically published without overwriting
+   another/unknown file; only then is `ready` + the authoritative path
+   committed in one transaction. Transient **download** errors get bounded
+   per-run attempts with exponential backoff and jitter; an Essentia tagging
+   failure is one attempt per pass (no in-run redownload) and is recorded as
+   `retryable_failure` with `next_retry_at` from the same backoff, so the next
+   due pass downloads and tags it again. Persistent failure records
+   `retryable_failure` + `next_retry_at` and attempt count. Local errors
+   (disk/tag/encode/publish) record `local_failure` and are not sent through
+   YouTube retry logic. Permanent errors record `unavailable` with a reason
+   and are not retried every run.
 8. **Regenerate playlists** for every active playlist/album source from its
    stored snapshot, including when zero new tracks were downloaded. Order is
    preserved; only ready files that physically exist are included; unavailable,
    missing, tombstoned, failed and not-yet-downloaded entries are omitted.
    M3U8 paths are relative to `playlists/` (`../Artist/Album/...`), with
    `#EXTINF` duration/display text read from tags where possible.
-9. **Maintenance**: incremental ReplayGain for new/changed audio files (see
+9. **Maintenance**: incremental ReplayGain for new/changed audio files (which
+   already include the final Essentia tags; see
    below; a full-root `rsgain easy -p no_album -S <root>` sweep remains
    available); SQLite integrity and foreign-key checks; post-download existence
    validation. Failures are reported per root and do not stop later roots.
@@ -735,6 +763,141 @@ work):
     (skipped / unavailable / tombstoned / failed are distinct). A failed root or
     unhandled exception attempts one ntfy error notification and continues with
     later roots.
+
+### Essentia CPU genre and mood tagging (new tracks)
+
+Newly downloaded tracks are content-tagged with Essentia **before** they enter
+the visible library, using your Opus-supporting tagger fork
+[`zigzag1001/opus_Essentia-to-Metadata`](https://github.com/zigzag1001/opus_Essentia-to-Metadata)
+in **CPU mode**. Your existing library is not rescanned: files already tracked
+as READY are never re-tagged, so the manual GPU tagging run you already did is
+left as-is. New downloads, repairs, re-downloads and `requeue`d tracks are
+tagged when they are published.
+
+**Tags written** (Ogg Opus Vorbis comments, alongside the existing
+title/artist/album/MusicBrainz/artwork tags):
+
+| Tag | Content |
+| --- | --- |
+| `GENRE` | Formatted Essentia genres, semicolon-separated: up to the configured number that pass the genre threshold (e.g. `Electronic - Experimental; Electronic - Minimal; ...`). The tagger keeps at least its top genre even below threshold. |
+| `MOOD` | Formatted moods (top 3 above the mood threshold, semicolon-separated, e.g. `Relaxing; Meditative; Soundscape`). Omitted if no mood passes the threshold. |
+| `ESSENTIA_GENRE` | Raw confidence dump, e.g. `Essentia: Electronic---Experimental: 35.10%, ...`. |
+| `ESSENTIA_MOOD` | Raw mood confidence dump (written when moods pass). |
+
+**CPU mode and Opus support.** The Docker image installs the CPU-only
+`essentia-tensorflow==2.1b6.dev1389` wheel (Python 3.12, Linux x86_64) and
+downloads the ~87 MB Discogs-400 genre / MTG-Jamendo mood / Discogs-Effnet
+models; no GPU, CUDA driver or NVIDIA toolkit is used. For each new track the
+tagger runs as a separate subprocess in single-file CPU mode:
+
+```text
+python tag_music.py <staged.opus> --auto --single-file -w 1 -g 5 -gt 10 \
+  -mt 0.5 -gf parent_child --max-duration 300 \
+  --log-dir <root>/.ytm-sync/essentia-logs/<video_id> [--model-dir /app/essentia_models] --overwrite
+```
+
+`--auto -gt 10 -w 1 -g 5` matches your manual run (`-g` is “number of genres”;
+`-w 1` is one sequential worker); the mood threshold defaults to 0.5%, format
+to `parent_child`, confidence tags to on, and analysis to the first 300s.
+Effectively the tagger is invoked sequentially per new track and exits after
+one file, so memory stays bounded to one model load (~2–3 GB); expect the
+tagger's documented ~5–15s per track on CPU plus a few seconds of model load
+for each new track (a short 3s test Opus took ~4s wall including model load in
+the built image). Existing READY/skipped tracks cost nothing.
+
+> **Vendored tagger note.** The fork's current `main` (`ff03317`) reverts the
+> Opus temp-WAV analysis commit. Essentia's CPU `MonoLoader` cannot decode Ogg
+> Opus directly — a live run against the built image failed every `.opus` with
+> `AudioLoader: Unsupported codec!`. This repository therefore vendors
+> `tag_music.py` verbatim from the fork's own Opus-support commit
+> `a49437f512b34ee9edbf7ae0d3d30d46b1ac59e0` (PR #1), which converts the Opus
+> input to a temporary 16 kHz mono WAV with `ffmpeg` for analysis and then
+> writes the resulting tags back to the Opus file. No changes were made to the
+> vendored source; see
+> [`src/ytm_sync/vendor/essentia_tagger/VENDOR.md`](src/ytm_sync/vendor/essentia_tagger/VENDOR.md).
+> `ffmpeg` must be on `PATH` for this conversion (it is in the Docker image).
+> Set `YTM_SYNC_ESSENTIA_SCRIPT` to use your own tagger checkout instead.
+
+**Where in the pipeline.** Essentia runs on the **staged** Opus after base
+metadata and artwork tagging/validation and before the write-ahead journal and
+atomic publish. Therefore:
+
+- the published file already contains the final Essentia tags; there is no
+  post-publish in-place rewrite of library audio;
+- `local_files.size_bytes`/`mtime_ns`, playlists, the ReplayGain ledger,
+  session log and cold DB mirror all describe the final tagged file;
+- a crash before publish leaves only staging (discarded/recovered normally);
+- the existing-file reuse path (`reuse_existing`) skips Essentia and never
+  touches the existing file.
+
+**Failure semantics (no untagged new audio).** If the tagger cannot start,
+times out, exits nonzero, reports a tag-write error, writes no Essentia tags
+when overwrite is enabled, or leaves the staged file unreadable / without the
+expected `youtube_id`, the track is **not published**. It is recorded as a
+`retryable_failure` (not `local_failure`, so no manual `requeue` is needed),
+with `next_retry_at` from the normal retry backoff; the run exits partial
+(10), logs `Essentia tagging failed for <title> [<id>]; track was not published
+and will be retried after Ns: ...`, and a later sync downloads/tags it again.
+If the tagger stays broken, tracks stay retryable and no untagged file appears
+in the library. A timeout is configurable:
+`YTM_SYNC_ESSENTIA_TIMEOUT` (default 300s per track).
+
+**Defaults and overrides** (all optional; listed in [`.env.example`](.env.example)):
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `YTM_SYNC_ESSENTIA_ENABLED` | `0` in settings; **`1` in the Docker image** | Tag new tracks. Set `0` in `.env` to disable in Compose or bare metal. |
+| `YTM_SYNC_ESSENTIA_GENRES` | `5` | Number of genre tags (1–10), `-g`. |
+| `YTM_SYNC_ESSENTIA_GENRE_THRESHOLD` | `10` | Genre confidence percent (0–100), `-gt`. |
+| `YTM_SYNC_ESSENTIA_MOOD_THRESHOLD` | `0.5` | Mood confidence percent (0–100), `-mt`. |
+| `YTM_SYNC_ESSENTIA_GENRE_FORMAT` | `parent_child` | `parent_child`, `child_parent`, `child_only` or `raw`, `-gf`. |
+| `YTM_SYNC_ESSENTIA_OVERWRITE` | `1` | Pass `--overwrite` so Essentia's `GENRE`/`MOOD` replace tags already on the staged file. Set `0` to preserve an existing `GENRE`/`MOOD` (and skip its confidence tag), matching the manual command without `--overwrite`. |
+| `YTM_SYNC_ESSENTIA_TIMEOUT` | `300` | Seconds per track before the subprocess is killed and the track retried (10–7200). |
+| `YTM_SYNC_ESSENTIA_MAX_DURATION` | `300` | Seconds of audio analysed; `0` = whole track (0–3600). |
+| `YTM_SYNC_ESSENTIA_MODEL_DIR` | image `/app/essentia_models`; bare metal `~/essentia_models` | Model directory. |
+| `YTM_SYNC_ESSENTIA_SCRIPT` / `YTM_SYNC_ESSENTIA_PYTHON` | bundled tagger / current Python | Advanced overrides for the tagger script or interpreter. |
+
+Because the tagger replaces the `GENRE` written earlier by base metadata
+tagging in the same staged file, `YTM_SYNC_ESSENTIA_OVERWRITE=1` is the default
+so new tracks actually receive Essentia genres even when MusicBrainz/YouTube
+supplied genres. If Essentia predicts no moods above the threshold, any
+existing `MOOD` is left untouched; the genre top-1 fallback means `GENRE` and
+`ESSENTIA_GENRE` are normally always present on success.
+
+**Logging.** Console (`sync`, stdout) shows:
+
+```text
+INFO    Essentia tagging (CPU): Song Title [VIDEO_ID] (genres<=5, genre_threshold=10%, mood_threshold=0.5%, format=parent_child, overwrite=True, timeout=300s) ...
+INFO    Essentia tags written for Song Title [VIDEO_ID] in 4.2s: GENRE=Electronic - Experimental; ...; MOOD=Relaxing; Meditative; Soundscape
+```
+
+`-v` adds the full tagger command, confidence-tag dumps, and
+`Running Essentia CPU tagging on staged Opus for ... before publish` /
+`Post-Essentia validation passed for ...`. The tagger's own per-track log is
+kept at `<root>/.ytm-sync/essentia-logs/<video_id>/essentia_tagger_*.log`
+(excluded from audio discovery); its stdout/stderr is captured and only
+summarized in the failure message, so TensorFlow chatter does not flood the
+console. `-q` still shows the failure `WARNING` and summary. Read-only runs
+never invoke Essentia (nothing is published).
+
+**Docker vs bare metal.** Compose/Docker needs no extra flags: rebuild the image
+and new downloads are tagged; existing `.env` files keep working. The image
+build downloads the models, so it needs network access. For bare metal,
+install the CPU wheel and models and enable it explicitly:
+
+```bash
+pip install 'essentia-tensorflow==2.1b6.dev1389' mutagen numpy
+# models land in ~/essentia_models (or use YTM_SYNC_ESSENTIA_MODEL_DIR):
+HOME="$HOME" bash src/ytm_sync/vendor/essentia_tagger/download_models.sh
+export YTM_SYNC_ESSENTIA_ENABLED=1      # or add to .env
+```
+
+`ffmpeg` must be on `PATH`. On unsupported platforms (non-x86_64 Linux or no
+CPU wheel for the interpreter), leave tagging disabled or point
+`YTM_SYNC_ESSENTIA_SCRIPT`/`YTM_SYNC_ESSENTIA_PYTHON` at an environment that
+has Essentia installed. This feature only tags **new** audio published by
+ytm-sync; to bulk-tag or retag the existing library, run your tagger manually
+as before.
 
 ### Incremental ReplayGain
 
@@ -909,7 +1072,10 @@ Maintenance summary fields (human summary and run JSON) include
   `youtube_view_count`, `youtube_like_count`; `mb_recording_id`,
   `mb_release_id`, `mb_artist_ids` (comma-joined), `isrc`, `label`,
   `catalog_number`; artwork as FLAC `metadata_block_picture` (front cover,
-  verified real MIME type).
+  verified real MIME type). When Essentia tagging is enabled, new tracks
+  additionally carry `GENRE`, `MOOD`, `ESSENTIA_GENRE` and `ESSENTIA_MOOD`
+  (see [Essentia CPU genre and mood tagging](#essentia-cpu-genre-and-mood-tagging-new-tracks));
+  those tags are written in staging and are part of the final published file.
 - Metadata precedence is one pure policy: YouTube title/artists are
   authoritative and never overwritten; source album/date are preserved when
   present; MusicBrainz fills missing album/date only from a release selected by
@@ -1120,6 +1286,40 @@ Navidrome (guest, GET-only):
   this environment; the timeout/cancellation path was exercised by blocking
   the rename, and the new stage logs are intended to identify the exact
   stuck syscall/stage using the procedure above.
+- Essentia CPU tagging of new tracks: unit tests cover config defaults/
+  validation, command construction (manual-flag parity, overrides, no
+  `--model-dir` when unset), runner kwargs/environment, readback/error/
+  timeout/no-tag/write-error/preserve-existing paths. Integration tests (13
+  new) inject a fake Essentia adapter and verify real sync/CLI behavior: one
+  call per newly published track on the staged file and none on skipped READY
+  or reused existing files; published bytes/`local_files` size+mtime (active
+  and cold), ReplayGain ledger, playlist, log, run record and notification all
+  reflect the post-Essentia file; disabled default changes nothing; an
+  `EssentiaTaggingError` publishes nothing, records `RETRYABLE_FAILURE` with
+  backoff and no in-run download retry, and after the delay a later pass
+  redownloads/tags and publishes; corrupt/wrong-id post-tag validation and
+  repeated failures stay retryable with no untagged audio; non-Essentia
+  publish errors remain `LOCAL_FAILURE`; read-only never invokes Essentia;
+  `-v` shows staging/publish debug lines and `-q` preserves the tagging
+  warning. Dockerfile/vendor/.env/README/ARCHITECTURE are cross-checked.
+  Live in the built CPU-only Docker image: the vendored tagger
+  (`a49437f` script) converted a generated Opus to a temporary WAV via
+  `ffmpeg`, analyzed it (model load + 3s clip ≈ 4s wall total) and wrote
+  `GENRE=Electronic - Experimental; ...`, `MOOD=Relaxing; Meditative;
+  Soundscape`, `ESSENTIA_GENRE=...`, `ESSENTIA_MOOD=...`, preserving
+  TITLE/ARTIST/ALBUM. With the fork's upstream `main` (`ff03317`) the same
+  Opus failed with `AudioLoader: Unsupported codec!`, which is why the Opus
+  support commit is vendored. A real `PublishService.publish` run inside the
+  image (real ffmpeg encode, base mutagen tags, real Essentia CPU subprocess,
+  real audio validation and atomic publish) produced a final file whose
+  `local_files.size_bytes` and `mtime_ns` exactly matched the published
+  inode, with base `GENRE=Pop` replaced by Essentia genres and all Essentia
+  tags present alongside `youtube_id`. Not exercised live: a full YouTube
+  download + tag run against the production library, real rsgain after
+  Essentia tags (fake-rsgain integration tests cover ledger/playlist order;
+  rsgain normally preserves non-ReplayGain Vorbis comments), and actual
+  per-track CPU timing on full-length music (the tagger repo documents
+  ~5–15s/track plus model load).
 
 Not verified live here: a real Navidrome `del`/`spoticheck` mutation
 (deliberately not exercised against the host's production playlists;

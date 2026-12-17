@@ -1,0 +1,3 @@
+# Vendored fork files are kept verbatim (including upstream trailing whitespace).
+src/ytm_sync/vendor/essentia_tagger/tag_music.py -whitespace
+src/ytm_sync/vendor/essentia_tagger/download_models.sh -whitespace

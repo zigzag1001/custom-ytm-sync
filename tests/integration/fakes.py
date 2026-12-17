@@ -662,6 +662,66 @@ class FakeYtMusic:
         )
 
 
+FAKE_ESSENTIA_MARKER = b"\nFAKE-ESSENTIA:GENRE=Electronic;MOOD=Calm\n"
+
+
+class FakeEssentia:
+    """Fake CPU Essentia tagger injected through ``SyncAdapters.essentia``.
+
+    The production tagger runs the vendored script as a subprocess on the
+    *staged* Opus.  This fake records each call, then by default appends
+    ``FAKE_ESSENTIA_MARKER`` bytes to the staged file to simulate new
+    GENRE/MOOD tags while keeping the fake tag header readable.  ``failures``
+    is a queue of exceptions to raise (one per call); ``mutator`` can rewrite
+    the staged file instead of appending the marker (e.g. to simulate a tagger
+    that corrupts the file or changes its embedded youtube_id).  Returns None
+    on success: PublishService must ignore the return value.
+    """
+
+    def __init__(
+        self,
+        *,
+        marker: bytes = FAKE_ESSENTIA_MARKER,
+        mutate: bool = True,
+        failures: Sequence[BaseException | None] | None = None,
+        mutator: Callable[[Path], None] | None = None,
+    ) -> None:
+        self.marker = marker
+        self.mutate = mutate
+        self.failures: list[BaseException | None] = list(failures or [])
+        self.mutator = mutator
+        self.calls: list[dict[str, Any]] = []
+
+    def tag(self, path: Path, *, root: Path, video_id: str, title: str) -> None:
+        target = Path(path)
+        existed = target.is_file()
+        before = target.read_bytes() if existed else b""
+        stat = target.stat() if existed else None
+        call: dict[str, Any] = {
+            "path": target,
+            "root": Path(root),
+            "video_id": video_id,
+            "title": title,
+            "existed": existed,
+            "bytes_before": before,
+            "mtime_ns_before": stat.st_mtime_ns if stat is not None else None,
+        }
+        self.calls.append(call)
+        failure = self.failures.pop(0) if self.failures else None
+        if failure is not None:
+            call["raised"] = failure
+            raise failure
+        if self.mutator is not None:
+            self.mutator(target)
+        elif self.mutate:
+            with open(target, "ab") as handle:
+                handle.write(self.marker)
+        after_stat = target.stat() if target.is_file() else None
+        call["bytes_after"] = target.read_bytes() if after_stat is not None else b""
+        call["mtime_ns_after"] = after_stat.st_mtime_ns if after_stat is not None else None
+        return None
+
+
 @dataclass
 class Fakes:
     """Bundle of injectable external fakes + ``SyncAdapters`` factory."""
@@ -1126,6 +1186,7 @@ def seed_playlist(
 __all__ = [
     "DEFAULT_NOW",
     "DEFAULT_SEED_URL",
+    "FAKE_ESSENTIA_MARKER",
     "FAKE_REPLAYGAIN_MARKER",
     "FAKE_TAG_MAGIC",
     "FileScanCall",
@@ -1133,6 +1194,7 @@ __all__ = [
     "FakeArtworkResolver",
     "FakeClock",
     "FakeEncoder",
+    "FakeEssentia",
     "FakeMusicBrainz",
     "FakeNotifier",
     "FakeRsgain",

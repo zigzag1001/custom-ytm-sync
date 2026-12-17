@@ -28,14 +28,17 @@ src/ytm_sync/
     legacy.py          read-only downloaded.txt parser
     ytmusic.py         yt-dlp flat inspection + single-pass download (staging)
     audio.py           ffmpeg Opus encode, mutagen tag/read/validate
+    essentia.py        CPU Essentia content tagging subprocess adapter for new tracks (optional)
     artwork.py         Cover Art Archive + cropped YouTube thumbnail
     musicbrainz.py     rate-limited MusicBrainz client (search + release-group tags)
     rsgain.py          full-root `rsgain easy ...` + explicit-file `rsgain custom ...` wrapper
     subsonic.py        Navidrome/Subsonic client: token auth, typed envelope/errors
     notifier.py        ntfy adapter (timeout, status checks, never raises)
+  vendor/essentia_tagger/  verbatim fork tag_music.py from Opus-support commit a49437f,
+                           download_models.sh, LICENSE, VENDOR.md (not imported)
   services/
     sync.py            per-root orchestration
-    publish.py         staging -> metadata -> tag/artwork -> atomic publish -> commit
+    publish.py         staging -> metadata -> tag/artwork -> optional Essentia CPU -> atomic publish -> commit
     playlists.py       derive M3U8 from snapshots + committed local files
     maintenance.py     incremental ReplayGain ledger (new/changed/external files), full sweeps
     controls.py        spoticheck/del workflow + pending work
@@ -525,6 +528,58 @@ expose cookies or PO tokens.
   seconds, -1 unknown)/has_artwork/readable.  Supports opus, ogg, flac, mp3,
   m4a at minimum; robust to odd filenames/Unicode.
 
+### essentia.py (optional CPU content tagging of new tracks)
+
+- `EssentiaTagger(settings: EssentiaSettings, *, runner=None, python=None,
+  tag_reader=None)`; importing it never imports Essentia/TensorFlow.  It runs
+  the vendored `src/ytm_sync/vendor/essentia_tagger/tag_music.py` as a
+  subprocess with the current Python (`sys.executable`) in single-file CPU
+  mode: `<staged.opus> --auto --single-file -w 1 -g <genres> -gt
+  <genre_threshold> -mt <mood_threshold> -gf <format> --max-duration
+  <seconds> --log-dir <root>/.ytm-sync/essentia-logs/<video_id>
+  [--model-dir <dir>] [--overwrite]`.  Defaults match the manual tagger run
+  (5 genres, genre threshold 10%, mood threshold 0.5%, parent_child,
+  confidence tags on, 300s analysis, overwrite on); `YTM_SYNC_ESSENTIA_*`
+  environment values are parsed into `Settings.essentia` (enabled default
+  False in settings; Docker image ENV sets enabled=1, model dir
+  `/app/essentia_models`; `YTM_SYNC_ESSENTIA_SCRIPT`/`_PYTHON` override the
+  vendored script/interpreter).
+- The vendored tagger is from the fork's Opus-support commit `a49437f`
+  (temp 16 kHz mono WAV conversion via `ffmpeg` for `.opus` analysis, tags
+  written back to Opus), not from `main` (`ff03317` reverts it; Essentia CPU
+  `MonoLoader` fails on Opus with `Unsupported codec!`). Files are verbatim;
+  no changes; provenance/license in `VENDOR.md`/`LICENSE`.  `ffmpeg` is in
+  the Docker image.
+- Failure mapping: disabled/missing staged file/missing script/launch
+  OSError/nonzero exit/timeout (`subprocess.TimeoutExpired`, default 300s,
+  configurable)/`Error writing tags`/unreadable readback/exit 0 with no
+  `ESSENTIA_GENRE`/`ESSENTIA_MOOD` tags (unless overwrite disabled and the
+  tagger logged `Skipping genres/moods`) all raise
+  `ytm_sync.errors.EssentiaTaggingError`.  Success reads back `GENRE`, `MOOD`,
+  `ESSENTIA_GENRE`, `ESSENTIA_MOOD` from the staged Opus with mutagen and logs
+  the written tags; DEBUG logs the command and confidence dumps.  Tagger
+  stdout/stderr is captured (not echoed raw except in failure details);
+  TensorFlow/oneDNN chatter is suppressed with `TF_CPP_MIN_LOG_LEVEL=3`.
+- Publish integration (`PublishService.publish`, optional
+  `essentia_tagger`): after base `tag_opus` + initial read validation and
+  destination choice, and only when not reusing an existing destination file,
+  the staged Opus is tagged, then re-read with `audio_info` and must remain
+  readable with the same embedded `youtube_id`; otherwise
+  `EssentiaTaggingError`.  Only then is the publish journal written and the
+  file atomically published.  Final size/mtime are recorded in `local_files`;
+  playlists, the ReplayGain ledger and the cold mirror therefore see the
+  final tagged bytes.  Existing READY files are never re-tagged; the
+  existing-file reuse path never runs Essentia; read-only never publishes and
+  never invokes the tagger.  Staging work is always cleaned by the caller.
+- `_execute_planned` catches `EssentiaTaggingError` separately from other
+  publish exceptions: records `record_retryable_failure(category=transient,
+  attempt_count=previous_attempts+1, next_retry_at=compute_next_retry(...))`,
+  returns `RETRYABLE_FAILURE` with reason `Essentia tagging failed: <safe>`,
+  sets partial failure (exit 10), logs `Essentia tagging failed for ...; track
+  was not published and will be retried after Ns: ...`.  No file is published
+  and no untagged track can become READY.  Other publish/tag failures remain
+  `LOCAL_FAILURE`; tagger outages do not require manual `requeue`.
+
 ### artwork.py
 
 ```python
@@ -632,10 +687,14 @@ Accounting rules:
   row whose path exists.  Missing items keep the frozen path row and are
   repaired on the next sync; tombstones never have a local file row and are
   never downloaded/adopted/playlisted.
-- Publish sequence: stage & tag -> choose destination (adopting same-video
+- Publish sequence: stage & base tag -> choose destination (adopting same-video
   tagged files, suffixing collisions, never overwriting a different/unknown
-  file) -> write `publish_journal` -> no-clobber hardlink into library ->
-  `record_ready` (ready + local file + delete journal, atomic) -> log/notify.
+  file) -> if reusing existing file skip content tagging, otherwise optional
+  Essentia CPU tagging of the staged Opus + re-validation -> write
+  `publish_journal` -> no-clobber hardlink into library -> `record_ready`
+  (ready + local file + delete journal, atomic) -> log/notify.  Essentia
+  failures raise `EssentiaTaggingError` before the journal; `_execute_planned`
+  records a retryable failure (see `essentia.py` above).
   Startup recovery finalizes a journaled destination whose embedded
   `youtube_id` matches; otherwise removes the journal and lets planning repair.
 - A track outcome is saved/recovered only after `record_ready` commits.

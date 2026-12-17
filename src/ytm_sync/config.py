@@ -231,6 +231,34 @@ class ToolSettings:
 
 
 @dataclass(frozen=True, slots=True)
+class EssentiaSettings:
+    """CPU Essentia content tagging for newly published tracks.
+
+    Defaults mirror the manual tagger run (``--auto -gt 10 -w 1 -g 5``:
+    5 genres, 10% genre threshold, tagger mood default 0.5%, parent-child
+    format, confidence tags enabled).  ``overwrite`` defaults to True so
+    Essentia's genre/mood tags replace metadata genre written earlier by the
+    base tagger on the same new file; set it false to preserve an existing
+    GENRE/MOOD tag (the tagger then skips that tag and its confidence tag).
+    """
+
+    enabled: bool = False
+    # Empty = bundled vendored tagger script / current Python interpreter /
+    # tagger default model directory (~/essentia_models).  Docker sets the
+    # model dir to /app/essentia_models.
+    script: str = ""
+    python: str = ""
+    model_dir: str = ""
+    genres: int = 5
+    genre_threshold: float = 10.0
+    mood_threshold: float = 0.5
+    genre_format: str = "parent_child"
+    overwrite: bool = True
+    timeout: float = 300.0
+    max_duration: int = 300
+
+
+@dataclass(frozen=True, slots=True)
 class Settings:
     roots: tuple[Path, ...]
     read_only: bool = False
@@ -245,6 +273,7 @@ class Settings:
     navidrome: NavidromeSettings = field(default_factory=NavidromeSettings)
     retry: RetrySettings = field(default_factory=RetrySettings)
     tools: ToolSettings = field(default_factory=ToolSettings)
+    essentia: EssentiaSettings = field(default_factory=EssentiaSettings)
     http_timeout: float = 15.0
     _secrets: tuple[str, ...] = field(default=(), repr=False, compare=False)
 
@@ -263,7 +292,8 @@ class Settings:
             f"Settings(roots={self.roots!r}, read_only={self.read_only!r}, state_dir={self.state_dir!r}, "
             f"youtube={self.youtube!r}, "
             f"musicbrainz={self.musicbrainz!r}, ntfy={self.ntfy!r}, navidrome={self.navidrome!r}, "
-            f"retry={self.retry!r}, tools={self.tools!r}, http_timeout={self.http_timeout!r})"
+            f"retry={self.retry!r}, tools={self.tools!r}, essentia={self.essentia!r}, "
+            f"http_timeout={self.http_timeout!r})"
         )
 
 
@@ -586,6 +616,71 @@ def parse_settings(
         cold_mirror_timeout_seconds=cold_mirror_timeout_seconds,
     )
 
+    try:
+        essentia_enabled = parse_bool(
+            source.get("YTM_SYNC_ESSENTIA_ENABLED"), default=False
+        )
+    except ConfigError as exc:
+        raise ConfigError(f"YTM_SYNC_ESSENTIA_ENABLED: {exc}") from exc
+    essentia_genre_format = (
+        _optional_text(source.get("YTM_SYNC_ESSENTIA_GENRE_FORMAT"))
+        or "parent_child"
+    ).lower()
+    if essentia_genre_format not in {"parent_child", "child_parent", "child_only", "raw"}:
+        raise ConfigError(
+            "YTM_SYNC_ESSENTIA_GENRE_FORMAT must be one of: parent_child, "
+            f"child_parent, child_only, raw; got {essentia_genre_format!r}"
+        )
+    try:
+        essentia_overwrite = parse_bool(
+            source.get("YTM_SYNC_ESSENTIA_OVERWRITE"), default=True
+        )
+    except ConfigError as exc:
+        raise ConfigError(f"YTM_SYNC_ESSENTIA_OVERWRITE: {exc}") from exc
+    essentia = EssentiaSettings(
+        enabled=essentia_enabled,
+        script=_optional_text(source.get("YTM_SYNC_ESSENTIA_SCRIPT")) or "",
+        python=_optional_text(source.get("YTM_SYNC_ESSENTIA_PYTHON")) or "",
+        model_dir=_optional_text(source.get("YTM_SYNC_ESSENTIA_MODEL_DIR")) or "",
+        genres=_parse_int(
+            "YTM_SYNC_ESSENTIA_GENRES",
+            source.get("YTM_SYNC_ESSENTIA_GENRES"),
+            default=5,
+            minimum=1,
+            maximum=10,
+        ),
+        genre_threshold=_parse_float(
+            "YTM_SYNC_ESSENTIA_GENRE_THRESHOLD",
+            source.get("YTM_SYNC_ESSENTIA_GENRE_THRESHOLD"),
+            default=10.0,
+            minimum=0.0,
+            maximum=100.0,
+        ),
+        mood_threshold=_parse_float(
+            "YTM_SYNC_ESSENTIA_MOOD_THRESHOLD",
+            source.get("YTM_SYNC_ESSENTIA_MOOD_THRESHOLD"),
+            default=0.5,
+            minimum=0.0,
+            maximum=100.0,
+        ),
+        genre_format=essentia_genre_format,
+        overwrite=essentia_overwrite,
+        timeout=_parse_float(
+            "YTM_SYNC_ESSENTIA_TIMEOUT",
+            source.get("YTM_SYNC_ESSENTIA_TIMEOUT"),
+            default=300.0,
+            minimum=10.0,
+            maximum=7200.0,
+        ),
+        max_duration=_parse_int(
+            "YTM_SYNC_ESSENTIA_MAX_DURATION",
+            source.get("YTM_SYNC_ESSENTIA_MAX_DURATION"),
+            default=300,
+            minimum=0,
+            maximum=3600,
+        ),
+    )
+
     # Redaction is a defensive net for logs/error strings, not a substitute
     # for never putting secrets into messages.  Very short values (e.g. a
     # one-character test password) would corrupt ordinary words if replaced
@@ -610,6 +705,7 @@ def parse_settings(
         navidrome=navidrome,
         retry=retry,
         tools=tools,
+        essentia=essentia,
         http_timeout=http_timeout,
         _secrets=tuple(secrets),
     )
@@ -644,6 +740,7 @@ __all__ = [
     "DEFAULT_BGUTIL_URL",
     "DEFAULT_MUSICBRAINZ_CONTACT",
     "DEFAULT_OUTPUT_DIR",
+    "EssentiaSettings",
     "MusicBrainzSettings",
     "NavidromeSettings",
     "NtfySettings",

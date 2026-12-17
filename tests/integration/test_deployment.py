@@ -547,3 +547,182 @@ def test_forcron_forwards_extra_arguments_to_worker_via_fake_sudo(
         assert proc.returncode == 2, (missing_job, proc.returncode, proc.stderr)
         assert calls == [], (missing_job, calls)
     assert _read_sudo_calls(log_path) == []
+
+
+# ---------------------------------------------------------------------------
+# Essentia CPU content tagging: image, vendored tagger, env docs (task-14)
+# ---------------------------------------------------------------------------
+
+
+def test_essentia_cpu_tagger_image_vendor_and_env_example(repo_root: Path) -> None:
+    dockerfile = _read(repo_root, "Dockerfile").replace("\r\n", "\n")
+    compose_text = _read(repo_root, "docker-compose.yml")
+    env_example = _read(repo_root, ".env.example")
+
+    # ---- Dockerfile: CPU-only essentia-tensorflow wheel + models + ENV --------
+    assert "essentia-tensorflow==2.1b6.dev1389" in dockerfile
+    assert "pip install --no-cache-dir 'essentia-tensorflow==2.1b6.dev1389'" in dockerfile
+    assert "no CUDA/GPU is required" in dockerfile
+    # Models are fetched in a separate image layer using the vendored script,
+    # and the build fails unless all three .pb model files landed.
+    assert "COPY src/ytm_sync/vendor/essentia_tagger/download_models.sh /tmp/download_models.sh" in dockerfile
+    assert "HOME=/app bash /tmp/download_models.sh" in dockerfile
+    for model in (
+        "discogs-effnet-bs64-1.pb",
+        "genre_discogs400-discogs-effnet-1.pb",
+        "mtg_jamendo_moodtheme-discogs-effnet-1.pb",
+    ):
+        assert f"test -f /app/essentia_models/{model}" in dockerfile, model
+    # The image enables Essentia by default and points at the bundled models;
+    # TF CPU chatter is suppressed.  (Compose relies on these image defaults and
+    # does not set any Essentia env vars itself; .env can override to 0.)
+    assert (
+        "    YTM_SYNC_ESSENTIA_ENABLED=1 \\\n"
+        "    YTM_SYNC_ESSENTIA_MODEL_DIR=/app/essentia_models \\\n"
+        "    TF_CPP_MIN_LOG_LEVEL=3\n"
+    ) in dockerfile
+    assert "YTM_SYNC_ESSENTIA" not in compose_text
+    assert "essentia" not in compose_text.lower()
+    compose = _load_compose(repo_root)
+    worker_env = compose["services"]["ytm-sync"].get("environment", {})
+    assert isinstance(worker_env, dict)
+    assert not any(
+        key.startswith("YTM_SYNC_ESSENTIA") or key == "TF_CPP_MIN_LOG_LEVEL"
+        for key in worker_env
+    ), worker_env
+
+    # ---- vendored fork files are present and non-empty -------------------------
+    vendor = repo_root / "src" / "ytm_sync" / "vendor" / "essentia_tagger"
+    for name in ("tag_music.py", "download_models.sh", "LICENSE", "VENDOR.md", "__init__.py"):
+        path = vendor / name
+        assert path.is_file(), f"missing vendored file {path}"
+    for name in ("tag_music.py", "download_models.sh", "LICENSE", "VENDOR.md"):
+        path = vendor / name
+        assert path.stat().st_size > 0, f"empty vendored file {path}"
+    vendor_md = (vendor / "VENDOR.md").read_text(encoding="utf-8")
+    assert "zigzag1001/opus_Essentia-to-Metadata" in vendor_md
+    assert "a49437f512b34ee9edbf7ae0d3d30d46b1ac59e0" in vendor_md
+    assert "verbatim" in vendor_md.lower()
+    assert "essentia-tensorflow==2.1b6.dev1389" in vendor_md
+    assert "single-file CPU mode" in vendor_md
+    assert "No source changes were made" in vendor_md
+    tag_src = (vendor / "tag_music.py").read_text(encoding="utf-8")
+    for flag in (
+        "--auto",
+        "--single-file",
+        "--genres",
+        "--genre-threshold",
+        "--mood-threshold",
+        "--genre-format",
+        "--max-duration",
+        "--log-dir",
+        "--model-dir",
+        "--overwrite",
+        "--workers",
+    ):
+        assert flag in tag_src, f"vendored tagger no longer defines {flag}"
+    models_sh = (vendor / "download_models.sh").read_text(encoding="utf-8")
+    assert "MODEL_DIR=\"${HOME}/essentia_models\"" in models_sh
+    for model in (
+        "discogs-effnet-bs64-1.pb",
+        "genre_discogs400-discogs-effnet-1.pb",
+        "mtg_jamendo_moodtheme-discogs-effnet-1.pb",
+    ):
+        assert model in models_sh, model
+
+    # ---- .env.example Essentia block documents the defaults + behavior --------
+    assert "# --- Essentia CPU content tagging (new tracks only)" in env_example
+    assert "https://github.com/zigzag1001/opus_Essentia-to-Metadata" in env_example
+    assert "CPU single-file" in env_example
+    assert "no GPU required" in env_example
+    for needle in (
+        "YTM_SYNC_ESSENTIA_ENABLED = 1",
+        "YTM_SYNC_ESSENTIA_GENRES = 5",
+        "YTM_SYNC_ESSENTIA_GENRE_THRESHOLD = 10",
+        "YTM_SYNC_ESSENTIA_MOOD_THRESHOLD = 0.5",
+        "YTM_SYNC_ESSENTIA_GENRE_FORMAT = parent_child",
+        "YTM_SYNC_ESSENTIA_OVERWRITE = 1",
+        "YTM_SYNC_ESSENTIA_TIMEOUT = 300",
+        "YTM_SYNC_ESSENTIA_MAX_DURATION = 300",
+        "YTM_SYNC_ESSENTIA_MODEL_DIR = /app/essentia_models",
+        "YTM_SYNC_ESSENTIA_SCRIPT =",
+        "YTM_SYNC_ESSENTIA_PYTHON =",
+    ):
+        assert needle in env_example, needle
+    assert "--auto -gt 10 -w 1 -g 5" in env_example
+    assert "never scanned or modified" in env_example
+    assert "NOT published" in env_example
+    assert "retryable failure" in env_example
+    assert "essentia-tensorflow==2.1b6.dev1389" in env_example
+    assert "YTM_SYNC_ESSENTIA_ENABLED = 0 in .env" in env_example
+
+    # ---- README Essentia section + workflow/logging/failure docs --------------
+    readme = _read(repo_root, "README.md")
+    assert "### Essentia CPU genre and mood tagging (new tracks)" in readme
+    assert "zigzag1001/opus_Essentia-to-Metadata" in readme
+    assert "a49437f512b34ee9edbf7ae0d3d30d46b1ac59e0" in readme
+    assert "essentia-tensorflow==2.1b6.dev1389" in readme
+    assert "no GPU, CUDA driver or NVIDIA toolkit is used" in readme
+    # Manual CPU command equivalence and exact default flags.
+    assert "`--auto -gt 10 -w 1 -g 5` matches your manual run" in readme
+    assert "--auto --single-file -w 1 -g 5 -gt 10" in readme
+    assert "-mt 0.5 -gf parent_child --max-duration 300" in readme
+    assert "--log-dir <root>/.ytm-sync/essentia-logs/<video_id>" in readme
+    assert "--overwrite" in readme
+    # Pipeline placement + final-facts guarantees.
+    readme_flat = " ".join(readme.split())
+    assert "and before the write-ahead journal and atomic publish" in readme_flat
+    assert "no post-publish in-place rewrite of library audio" in readme_flat
+    assert "`local_files.size_bytes`/`mtime_ns`, playlists, the ReplayGain ledger" in readme_flat
+    assert "the existing-file reuse path (`reuse_existing`) skips Essentia" in readme_flat
+    # Failure semantics: retryable, not published, backoff, partial exit 10.
+    assert "Failure semantics (no untagged new audio)" in readme
+    assert "recorded as a `retryable_failure` (not `local_failure`, so no manual `requeue` is needed)" in readme_flat
+    assert "`next_retry_at` from the normal retry backoff" in readme_flat
+    assert "the run exits partial (10)" in readme_flat
+    assert "Essentia tagging failed for <title> [<id>]; track was not published" in readme_flat
+    assert "no untagged file appears in the library" in readme_flat
+    # Defaults table agrees with EssentiaSettings / Dockerfile.
+    for needle in (
+        "| `YTM_SYNC_ESSENTIA_ENABLED` | `0` in settings; **`1` in the Docker image** |",
+        "| `YTM_SYNC_ESSENTIA_GENRES` | `5` |",
+        "| `YTM_SYNC_ESSENTIA_GENRE_THRESHOLD` | `10` |",
+        "| `YTM_SYNC_ESSENTIA_MOOD_THRESHOLD` | `0.5` |",
+        "| `YTM_SYNC_ESSENTIA_GENRE_FORMAT` | `parent_child` |",
+        "| `YTM_SYNC_ESSENTIA_OVERWRITE` | `1` |",
+        "| `YTM_SYNC_ESSENTIA_TIMEOUT` | `300` |",
+        "| `YTM_SYNC_ESSENTIA_MAX_DURATION` | `300` |",
+    ):
+        assert needle in readme, needle
+    # Logging docs match the console contract and the real adapter output.
+    assert "INFO    Essentia tagging (CPU): Song Title [VIDEO_ID]" in readme
+    assert "INFO    Essentia tags written for Song Title [VIDEO_ID]" in readme
+    assert "Running Essentia CPU tagging on staged Opus for ... before publish" in readme
+    assert "Post-Essentia validation passed for ..." in readme
+    assert "`-q` still shows the failure `WARNING` and summary" in readme
+    assert "Read-only runs never invoke Essentia (nothing is published)" in readme_flat
+    assert "essentia-logs/<video_id>" in readme
+    # Earlier README sections cross-reference the feature (image size/defaults).
+    assert "The image enables Essentia tagging of new tracks by default" in " ".join(readme.split())
+    assert "set `YTM_SYNC_ESSENTIA_ENABLED = 0` in `.env` to turn it off" in " ".join(readme.split())
+
+    # ---- ARCHITECTURE contract: adapter, failure mapping, publish placement --
+    arch = _read(repo_root, "docs/ARCHITECTURE.md")
+    arch_flat = " ".join(arch.split())
+    assert "### essentia.py (optional CPU content tagging of new tracks)" in arch
+    assert "importing it never imports Essentia/TensorFlow" in arch_flat
+    assert "single-file CPU mode" in arch_flat
+    assert "--auto --single-file -w 1 -g <genres> -gt <genre_threshold> -mt <mood_threshold> -gf <format> --max-duration <seconds> --log-dir <root>/.ytm-sync/essentia-logs/<video_id>" in arch_flat
+    assert "Defaults match the manual tagger run (5 genres, genre threshold 10%, mood threshold 0.5%, parent_child, confidence tags on, 300s analysis, overwrite on)" in arch_flat
+    assert "enabled default False in settings; Docker image ENV sets enabled=1, model dir `/app/essentia_models`" in arch_flat
+    assert "a49437f" in arch and "ff03317" in arch
+    assert "Unsupported codec!" in arch_flat
+    assert "`ytm_sync.errors.EssentiaTaggingError`" in arch_flat
+    assert "`TF_CPP_MIN_LOG_LEVEL=3`" in arch_flat
+    assert "after base `tag_opus` + initial read validation and destination choice, and only when not reusing an existing destination file, the staged Opus is tagged" in arch_flat
+    assert "must remain readable with the same embedded `youtube_id`; otherwise `EssentiaTaggingError`" in arch_flat
+    assert "Existing READY files are never re-tagged; the existing-file reuse path never runs Essentia; read-only never publishes and never invokes the tagger" in arch_flat
+    assert "`record_retryable_failure(category=transient, attempt_count=previous_attempts+1, next_retry_at=compute_next_retry(...))`" in arch_flat
+    assert "returns `RETRYABLE_FAILURE` with reason `Essentia tagging failed: <safe>`" in arch_flat
+    assert "sets partial failure (exit 10)" in arch_flat
+    assert "Other publish/tag failures remain `LOCAL_FAILURE`; tagger outages do not require manual `requeue`" in arch_flat
