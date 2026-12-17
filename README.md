@@ -218,6 +218,154 @@ relocated location starts as new state and re-imports legacy `downloaded.txt`
 only (losing tombstones/failure history). Root keys can be printed with
 `docker compose run --rm --entrypoint python ytm-sync -c "from ytm_sync.state_paths import root_key; print(root_key('/music'))"`.
 
+### Backup, restore, and moving the library
+
+The library files and the SQLite state are **two separate things** and both
+matter:
+
+- **Library roots** (`/mnt/omv/storage/music/audio/org/` → `/music`,
+  `/mnt/omv/storage/users/emma/music/` → `/emma_music`): audio, cover images,
+  `playlists/`, `current.log`/`last.log`, `urls.txt`, legacy `downloaded.txt`,
+  `.ytm-sync/runs/` run records, staging (idle) and `.ytm-sync/trash/`
+  quarantined deletion files.
+- **State databases** (Docker: the project-scoped named volume
+  `…_ytm-sync-state`, mounted at `/var/lib/ytm-sync`):
+  `<root-key>/state.sqlite3` per root plus empty advisory `locks/`. For this
+  deployment the container roots are `/music` and `/emma_music`, so the keys
+  are `d47414a78375815e` and `693bfd5042f6c27f`:
+  `/var/lib/ytm-sync/d47414a78375815e/state.sqlite3` and
+  `/var/lib/ytm-sync/693bfd5042f6c27f/state.sqlite3`.
+
+Why back up the DBs too: a fresh DB only re-imports legacy `downloaded.txt`
+and reconciles/adopts tagged files. It loses `del` tombstones (deleted tracks
+still in a subscribed playlist could be downloaded again), `requeue` intent,
+unavailable/retry/local-failure history, pending control cleanup/triggers,
+source snapshots, and the ReplayGain ledger/directory index (causing a fresh
+baseline scan). The library backup restores the audio; the state volume
+restores what ytm-sync knows about it. Back up `.env` (credentials) separately
+and securely; it is not in the state volume.
+
+#### Quiesce first
+
+`StateStore.close()` checkpoints the WAL after every successful/clean command,
+so an idle `state.sqlite3` is complete. Before copying, ensure **no**
+`ytm-sync sync`, `control`, `requeue` or backup/restore helper is running:
+temporarily disable cron (`forcron.sh`) or run between schedules; check
+`docker ps` and `docker volume ls`. Do not tar the volume while a job is
+writing. The empty `locks/*.lock` files may be included; they are advisory and
+harmless after restore.
+
+#### Back up (Docker/Compose)
+
+Set `BACKUP_DIR` to a host directory you want the archive in (created below),
+then run from the Compose directory:
+
+```bash
+export BACKUP_DIR=/mnt/omv/storage/backups
+sudo mkdir -p "$BACKUP_DIR"
+
+# 1) State databases + locks: tar the named volume via the worker image/Compose
+#    (--no-deps skips bgutil; -u 0:0 lets root read the volume and write the
+#    archive; the archive entries keep UID 1000 ownership).
+docker compose run --rm --no-deps -u 0:0 --entrypoint sh \
+  -v "$BACKUP_DIR:/backup" ytm-sync \
+  -c 'tar -C /var/lib/ytm-sync -czf /backup/ytm-sync-state-$(date +%Y%m%d-%H%M%S).tar.gz .'
+
+# 2) Library roots (includes hidden .ytm-sync/runs, trash, playlists, logs).
+#    rsync -aH is fine on local ext4/XFS; avoid -A/-X on SMB/NFS/FUSE mounts.
+sudo rsync -aH /mnt/omv/storage/music/audio/org/ \
+  "$BACKUP_DIR/library-music/"
+sudo rsync -aH /mnt/omv/storage/users/emma/music/ \
+  "$BACKUP_DIR/library-emma_music/"
+
+# 3) Configuration/secrets (store securely; not in the state archive)
+cp docker-compose.yml "$BACKUP_DIR/"
+sudo cp .env "$BACKUP_DIR/env.backup"   # contains Navidrome/ntfy credentials
+```
+
+The state archive is typically tiny (tens of KB to a few MB). To inspect it:
+`tar -tzf "$BACKUP_DIR"/ytm-sync-state-*.tar.gz`.
+
+For **bare-metal** runs:
+
+- Without `YTM_SYNC_STATE_DIR`, each DB is `<root>/.ytm-sync/state.sqlite3`
+  inside the library; copying the root tree with `rsync -a`/`tar` backs up both
+  library and state together.
+- With `YTM_SYNC_STATE_DIR`, also copy `<state_dir>/` (the per-root `<key>/`
+  directories); the library roots alone will not contain the DBs.
+
+#### Restore (Docker/Compose)
+
+Restore **both** the library roots and the state volume from the same backup
+point. Stop cron/no worker containers first.
+
+```bash
+export BACKUP_DIR=/mnt/omv/storage/backups
+ARCHIVE="$BACKUP_DIR/ytm-sync-state-YYYYMMDD-HHMMSS.tar.gz"   # pick your file
+ARCHIVE_NAME="$(basename "$ARCHIVE")"
+
+# 1) Restore library files with rsync/tar to the host paths mounted into
+#    /music and /emma_music (preserve relative layout; keep hidden .ytm-sync).
+
+# 2) Restore the state volume. The worker volume is created/mounted
+#    automatically by compose run; clear it first so no stale root DB survives.
+docker compose run --rm --no-deps -u 0:0 --entrypoint sh \
+  -v "$BACKUP_DIR:/backup:ro" ytm-sync \
+  -c "find /var/lib/ytm-sync -mindepth 1 -maxdepth 1 -exec rm -rf {} + && tar -C /var/lib/ytm-sync -xzf /backup/$ARCHIVE_NAME"
+
+# 3) Verify read-only before any writable run (inventory is always read-only;
+#    sync --read-only plans against the restored DB and never writes).
+docker compose run --rm ytm-sync inventory
+docker compose run --rm ytm-sync --read-only sync
+```
+
+`inventory` should report `state: existing state database (in-memory
+snapshot)` and the restored item counts; a read-only sync shows existing
+tracks as already present/up to date. Then re-enable cron. If the volume had
+never been created, `compose run` creates it (owned by UID 1000 from the image
+directory) before the root restore step.
+
+#### Moving the library
+
+The database key is derived from the **container root path** (`/music`,
+`/emma_music`), not from the host directory behind it.
+
+- **Host storage moves, container targets stay `/music` and `/emma_music`:**
+  back up as above, move the files on the host, update the host side of the
+  bind mounts in `docker-compose.yml` (and any path mapping that changed), and
+  restore the state volume. **No rekeying is needed** — DB paths are
+  library-relative and match.
+- **Container mount targets or `OUTPUT_DIRS` change** (e.g. `/music` →
+  `/srv/music`): the key changes. Compute the new keys inside the image:
+  ```bash
+  docker compose run --rm --no-deps --entrypoint python ytm-sync -c \
+    "from ytm_sync.state_paths import root_key; print(root_key('/srv/music'))"
+  ```
+  After restoring the state archive, rename each key directory inside the
+  volume (or extract the archive under the new key):
+  ```bash
+  docker compose run --rm --no-deps -u 0:0 --entrypoint sh ytm-sync -c \
+    'mv /var/lib/ytm-sync/<old-key> /var/lib/ytm-sync/<new-key>'
+  ```
+  Update `OUTPUT_DIRS`, the Compose bind targets, and `NAVI_PATH_MAP` (the
+  remote paths Navidrome reports must still map to the new local roots). Also
+  re-check `urls.txt`/playlists; playlists use library-relative `../` paths, so
+  the internal layout should stay the same. Verify with `inventory` and
+  `--read-only sync` as above.
+- **Bare metal without `YTM_SYNC_STATE_DIR`:** the DB moves with the root; no
+  rekey. With `YTM_SYNC_STATE_DIR`, move `<state_dir>/<old-key>` to
+  `<state_dir>/<new-key>` if the absolute root path changes.
+- If you only want to *test* a moved library without touching the original
+  state, use a fresh `YTM_SYNC_STATE_DIR`/volume and run `inventory` or
+  `--read-only sync` first; a fresh DB only reads/reports, no writes in
+  read-only mode.
+
+This backup/restore/rekey flow was exercised in the built image: volume tar →
+restore into a fresh named volume → read-only sync found the restored ledger
+at the same container path; mounting the copied root at a new container path
+changed the key (state not found); renaming `<old-key>` → `<new-key>` in the
+volume made the read-only run find it again (`ReplayGain up to date`).
+
 ## Commands
 
 | Command | Purpose |
