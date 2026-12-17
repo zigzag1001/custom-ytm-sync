@@ -1,0 +1,459 @@
+# ytm-sync
+
+Reliable YouTube Music → self-hosted music library synchronizer (rewrite of
+`custom-ytm-sync`).
+
+`ytm-sync` downloads configured YouTube Music tracks/playlists/albums into one
+or more library roots, writes tagged Opus files with artwork, exports M3U8
+playlists in source order, applies ReplayGain, validates state after each pass,
+and handles Navidrome `spoticheck` / `del` control playlists. It is designed to
+run unattended from cron and to be safely repeatable.
+
+The behavioural contract is [`REWRITE_REQUIREMENTS.md`](REWRITE_REQUIREMENTS.md);
+the working architecture and module contracts are in
+[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
+
+> **Rewrite status:** this branch implements the full modular rewrite
+> (state store, read-only mode, atomic publishing, playlists, MusicBrainz
+> metadata policy, ReplayGain, Navidrome controls, migration/audit, tests and
+> deployment). The legacy `py/` scripts are removed. Live flat inspection,
+> one-track yt-dlp download/encode/tag/artwork, MusicBrainz + Cover Art Archive
+> enrichment, transient retry, and read-only control were exercised against
+> the supplied test playlist and a real Navidrome (GET-only) in temporary
+> roots. `rsgain` and live Navidrome mutations were not run against production
+> data; see [Verification and limits](#verification-and-limits).
+
+## Read-only safety switch (test against a real library first)
+
+Two equivalent switches disable **all** file creation, modification and
+deletion:
+
+```bash
+# environment / .env
+YTM_SYNC_READ_ONLY=1
+
+# or per invocation (before or after the subcommand)
+ytm-sync --read-only sync
+ytm-sync sync --read-only
+ytm-sync --read-only control
+```
+
+`ytm-sync inventory` is **always** read-only, even without the switch.
+
+In read-only mode nothing is written anywhere: not the state database or its
+`-wal`/`-shm` sidecars, not `.ytm-sync/`, lock files, staging/work directories,
+downloaded audio, thumbnails, logs, playlists, backups, tags/artwork, ReplayGain
+changes or quarantine/trash. External mutations are suppressed as well: no
+yt-dlp download, no ffmpeg, no `rsgain`, no ntfy POST and no Navidrome
+`updatePlaylist` call. Only reads are performed.
+
+What read-only sync still does, so the run is a real test of the new planner:
+
+- Opens an existing new-format state DB as an in-memory snapshot (fail-closed if
+  a non-empty WAL is present), or simulates legacy `downloaded.txt` migration
+  in memory.
+- Runs recovery checks, filesystem validation, adoption of untracked tagged
+  audio and reconciliation against the read-only in-memory state.
+- Reads `urls.txt`, refreshes sources with flat yt-dlp inspection, plans new /
+  repair / retry / recheck downloads, and reports archived, missing,
+  unavailable, tombstoned and waiting entries separately.
+- Computes playlist M3U8 contents and diffs against what is on disk, without
+  writing; reports ReplayGain as `would_run`.
+- Leaves `current.log`/`last.log` untouched and prints would-be log lines.
+- Validates read-only `del` targets and reports `would_delete` / failures;
+  reports `would_clear` for a non-empty `spoticheck`. It never changes Navidrome.
+
+Safety is layered:
+
+1. Services branch on `read_only` and only plan; `WriteGate(read_only=True)`
+   raises `ReadOnlyViolation` on any attempted mutation.
+2. The CLI installs a Python audit hook (`ReadOnlyAuditGuard`) for read-only
+   sync/control/requeue and always for inventory. It blocks write-mode
+   `open`/`os.open`, mkdir/remove/rename/replace/link/symlink/chmod/utime/
+   truncate calls, and `subprocess.Popen`. `ytm_sync` disables bytecode writing
+   for its submodules (`sys.dont_write_bytecode`); CPython may still cache the
+   package `__init__` bytecode on the very first import in a writable install
+   location. Run with `python -B -m ytm_sync`, or set
+   `PYTHONDONTWRITEBYTECODE=1` (the Docker image does), for zero `.pyc` files
+   anywhere. None of this touches the music library.
+3. yt-dlp receives cookies as an in-memory stream in read-only mode (yt-dlp
+   otherwise rewrites the cookie file on close) and `cachedir=False`.
+4. Tests snapshot the tree (paths, file hashes, sizes, mtime_ns, dirs) and the
+   SQLite sidecar bytes before/after read-only runs.
+
+The audit hook covers the Python process and subprocess launches. Reading a
+file can still update filesystem `atime` at the OS level; no content, metadata
+or directory entry is changed by ytm-sync.
+
+### Recommended first run on the real library
+
+Use a copy of `.env` pointing at the real mounts (and real `NAVI_PATH_MAP`):
+
+```bash
+# 1. Local-only audit: old planner vs new state, migration preview, no network.
+ytm-sync inventory --json > inventory.json
+ytm-sync inventory
+
+# 2. Full dry run: flat-lists playlists, plans downloads/playlists, skips every write.
+ytm-sync --read-only sync
+
+# 3. Navidrome dry run: GET-only; validates del targets / spoticheck triggers,
+#    runs the read-only sync plan when a trigger or --forcesync is present.
+ytm-sync --read-only control
+ytm-sync --read-only control --forcesync
+```
+
+Compare the inventory with previous `current.log`/`last.log` and the old
+`downloaded.txt`. When satisfied, run one writable pass on the real library
+(ideally with a backup): the legacy archive is imported into
+`<root>/.ytm-sync/state.sqlite3` automatically and `downloaded.txt` is left
+untouched on disk.
+
+## Install
+
+Python 3.12 is required. Runtime tools: `ffmpeg`, `rsgain`, and (recommended for
+yt-dlp EJS challenges) `deno`. The Docker image includes all of them.
+
+```bash
+python -m venv .venv
+. .venv/bin/activate            # Windows: .venv\Scripts\activate
+pip install -e ".[dev]"
+ytm-sync --version
+```
+
+Copy [`.env.example`](.env.example) to `.env` and fill in real values. Real
+environment variables override `.env`. Never commit `.env` or credentials.
+
+Docker:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.cron.yml build
+docker compose -f docker-compose.yml -f docker-compose.cron.yml run --rm ytmusic-dl
+# control job:
+docker compose -f docker-compose.yml -f docker-compose.cron_2.yml run --rm ytmusic-dl
+```
+
+The worker runs as UID/GID `1000:1000`, mounts `./src`/`.env` and the music
+libraries, and uses the shared external `caddy_network` with the
+`bgutil-provider` service. See the compose files for the host mount paths.
+
+## Commands
+
+| Command | Purpose |
+| --- | --- |
+| `ytm-sync sync` | Downloader/maintenance pass for every configured root in order. |
+| `ytm-sync control [--forcesync]` | Navidrome control job: `del` deletions and `spoticheck` sync triggers; `--forcesync` runs the downloader immediately (coalesces with a trigger into one pass). |
+| `ytm-sync inventory [--json]` (alias `audit`) | Always read-only local inventory, migration preview and old-vs-new planner comparison. No network. |
+| `ytm-sync requeue VIDEO_ID...` | Explicitly clear tombstone / unavailable / legacy / failure state (cancels pending delete cleanup) so a later sync downloads it again. Refuses ready/missing and read-only mode. |
+
+Global options (before or after the subcommand): `--read-only`, `--root DIR`
+(repeatable; replaces `OUTPUT_DIRS`), `--help`, `--version`.
+
+### Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| `0` | Success. |
+| `10` | Partial per-track/source failure (transient/local failure, source listing failure, outstanding retry/local failure, unreadable `urls.txt`, control deletion/clear failure unless another code applies). |
+| `11` | Maintenance failure (ReplayGain or state integrity). |
+| `12` | Fatal configuration / usage error. |
+| `13` | Root failure (missing/non-directory/corrupt root) or inventory root error. |
+| `14` | Navidrome control work failed (deletion validation/API/quarantine/playlist update, trigger not handled). |
+| `15` | A write was refused because read-only mode was active (e.g. `requeue --read-only`, or the audit guard caught an attempted mutation). |
+
+Permanent `UNAVAILABLE` tracks are recorded, reported and skipped without making
+the run "partial"; retryable/local failures and outstanding failed states do
+make it partial so cron monitoring can alert. A failed root does not prevent
+later roots from being processed. A failed ntfy notification or failed
+ReplayGain/notification never aborts downloads; notification failures are
+reported without changing the track outcome.
+
+## Configuration
+
+Canonical names are listed in [`.env.example`](.env.example). Legacy names are
+preserved: `OUTPUT_DIRS`, `MUSICBRAINZ_CONTACT`, `YTDL_NO_MUSICBRAINZ`,
+`YTDL_COOKIES`, `YTDL_PO_TOKEN`, `YTDL_BGUTIL_URL`, `NTFY_url` (also
+`NTFY_URL`), `NTFY_USER`, `NTFY_PASSWORD`, `NAVI_URL`, `NAVI_USER`, `NAVI_PASS`,
+`SALT`, `SUB_VER`, `SUB_C`.
+
+Key settings:
+
+- `OUTPUT_DIRS`: ordered whitespace-separated library roots. Each root owns
+  `<root>/.ytm-sync/state.sqlite3`, logs (`current.log`, `last.log`), playlists
+  (`playlists/`), optional `urls.txt`, staging/work, trash and run records.
+- `urls.txt` per root: one URL per line; blank lines and lines starting with `#`
+  are ignored. A root without `urls.txt` skips downloads but still runs
+  reconciliation, playlist regeneration, ReplayGain and integrity checks.
+  Removing a URL unsubscribes matching `urls.txt` sources (tombstones persist;
+  re-adding a URL does not silently clear a tombstone — use `requeue`).
+- `YTDL_NO_MUSICBRAINZ=1` disables optional MusicBrainz enrichment.
+  `MUSICBRAINZ_CONTACT` is sent in the client User-Agent. Enrichment failures or
+  no match never prevent saving.
+- `YTDL_COOKIES`: optional Netscape cookie file. `YTDL_PO_TOKEN`: optional manual
+  mweb GVS PO token. `YTDL_BGUTIL_URL`: bgutil provider URL (default
+  `http://bgutil-provider:4416`; set empty to disable).
+- `NAVI_PATH_MAP`: `REMOTE_PREFIX=LOCAL_ROOT` mappings separated by `;` or
+  newlines, e.g. `/music/org/=/music/;/music/emma/=/emma_music/`. Local roots
+  must be configured `OUTPUT_DIRS`. The longest remote prefix wins, so
+  `/music/org` is not confused with an identity `/music` root. If no mapping
+  matches and the reported path is already under a POSIX configured root, an
+  identity mapping is used.
+- Tuning: retry attempts/backoff/jitter, `YTM_SYNC_UNAVAILABLE_RECHECK_DAYS`
+  (0 = never auto-retry unavailable; e.g. 30 rechecks monthly), MusicBrainz
+  threshold/rate/timeout, yt-dlp socket timeout, HTTP timeout, ffmpeg/rsgain
+  binaries and timeouts. Invalid values are fatal configuration errors.
+
+Secrets are never placed in `repr(settings)` or structured run records. Log and
+error strings pass through redaction for password/salt/token values (at least 4
+characters long; shorter values are never injected into messages but are not
+substring-redacted to avoid mangling ordinary words).
+
+## What a sync pass does
+
+For each configured root, under an exclusive advisory root lock
+(`.ytm-sync/locks/job.lock`; non-blocking so overlapping runs never duplicate
+work):
+
+1. **Open state** and import legacy `downloaded.txt` once if not yet imported.
+2. **Start the session log**: `current.log` → `last.log`, fresh timestamped
+   `current.log`.
+3. **Recover journals**: a file published just before a crash is finalized only
+   if it is a regular non-symlink file whose embedded `youtube_id` matches the
+   journal. Foreign/unreadable files are never claimed or overwritten.
+   Tombstoned videos are never resurrected. Interrupted staging is discarded.
+4. **Reconcile/adopt**: tracked files are stat-validated; READY files that
+   vanished become `missing` (local row and frozen path retained) and are
+   repaired on the next download pass. Untracked audio carrying an embedded
+   YouTube ID is adopted (or relocated if moved), except tombstoned IDs. Files
+   with no discoverable YouTube ID are left alone and never matched by
+   title/filename. Already-valid files are not retagged.
+5. **Refresh sources**: `urls.txt` entries are inspected in flat mode first
+   (title, ID, ordered video IDs). New snapshots replace old ones atomically on
+   success; failures keep the previous snapshot and are reported. Removed URLs
+   deactivate their sources.
+6. **Plan**: already-archived, unavailable, tombstoned, legacy-bare and
+   waiting-retry entries are skipped *before* full resolution/download. Missing
+   files are repaired; due retryable failures are retried; due unavailable
+   rechecks are rechecked; new entries are planned. Flat-reported permanent
+   availability is recorded without a download. A video appearing in multiple
+   sources is downloaded once per pass.
+7. **Process tracks independently** (new/repair/retry/recheck): yt-dlp resolves
+   and downloads `bestaudio/best` in a single pass into
+   `.ytm-sync/work/<run>/<video>/` (thumbnail + info JSON live only there);
+   optional MusicBrainz enrichment; ffmpeg encodes a high-quality Opus;
+   artwork is fetched (Cover Art Archive for a confident release, else the
+   YouTube thumbnail center-cropped square JPEG); all metadata/artwork are
+   embedded and validated in staging; a write-ahead journal is recorded; the
+   file is atomically published without overwriting another/unknown file; only
+   then is `ready` + the authoritative path committed in one transaction.
+   Transient errors get bounded per-run attempts with exponential backoff and
+   jitter; persistent failure records `retryable_failure` + `next_retry_at` and
+   attempt count. Local errors (disk/tag/encode/publish) record `local_failure`
+   and are not sent through YouTube retry logic. Permanent errors record
+   `unavailable` with a reason and are not retried every run.
+8. **Regenerate playlists** for every active playlist/album source from its
+   stored snapshot, including when zero new tracks were downloaded. Order is
+   preserved; only ready files that physically exist are included; unavailable,
+   missing, tombstoned, failed and not-yet-downloaded entries are omitted.
+   M3U8 paths are relative to `playlists/` (`../Artist/Album/...`), with
+   `#EXTINF` duration/display text read from tags where possible.
+9. **Maintenance**: `rsgain easy -p no_album -S <root>`; SQLite integrity and
+   foreign-key checks; post-download existence validation. Failures are
+   reported per root and do not stop later roots.
+10. **Notify**: if new tracks were saved, POST an ntfy digest titled
+    `Downloaded N song(s)` listing up to five numbered tracks followed by
+    `and N more` when needed. No summary is sent when nothing new was saved.
+    Notification failure is logged/reported and never aborts the pass.
+11. **Structured run record** at `.ytm-sync/runs/<run-id>.json` with per-track
+    outcomes, sources, maintenance, playlists, writes, notifications and counts
+    (skipped / unavailable / tombstoned / failed are distinct). A failed root or
+    unhandled exception attempts one ntfy error notification and continues with
+    later roots.
+
+### Archive and identity model
+
+- Identity is the YouTube video ID.
+- State is per root in SQLite (WAL, foreign keys, short transactions, versioned
+  schema migrations): `library_items`, `local_files`, `tombstones`, `sources`,
+  `source_members`, `pending_control_work`, `publish_journal`.
+- `ready` = published + tagged + committed; `missing` = was published, file is
+  gone, path is frozen and the next sync repairs it; `unavailable` = permanent
+  video failure (with reason; optional periodic recheck); `retryable_failure` =
+  transient/external failure with attempt count and `next_retry_at`;
+  `local_failure` = needs explicit repair/`requeue`; `tombstoned` = explicit
+  deletion intent; `legacy` = bare legacy IDs / invalid legacy paths preserved
+  without a path.
+- Legacy `downloaded.txt`: `UNAVAILABLE` → `unavailable`; bare IDs → `legacy`
+  (valid archived entries, skipped and omitted from playlists); existing path →
+  `ready`; missing path → `missing` (new planner repairs instead of silently
+  pruning); invalid/unsafe path → `legacy` with a warning. Duplicate-path
+  conflicts are reported. The text archive is never rewritten; backups are
+  therefore no longer needed for pruning.
+- Tombstones are not inferred for files that were already absent before the
+  rewrite. They begin empty on migration. Removing and re-adding a source does
+  not clear one; `ytm-sync requeue VIDEO_ID` is the explicit clear/resubscribe
+  operation (it cancels pending delete cleanup). Ready/missing items are
+  refused by requeue.
+- Paths are frozen once published. New tracks whose normalized path collides
+  with a reserved/occupied path get a deterministic ` (2)`, ` (3)`, … suffix;
+  repeating the same video resolves to the same path. A different or untracked
+  file is never overwritten.
+
+### Names, tags and metadata
+
+- Output: `<primary artist>/<album>/<all artists> - <title>.opus`, primary
+  artist = first credited artist, all artists joined with `, `. Missing values
+  use `Unknown Artist`, `Unknown`, `Unknown Title`. Titles remove YouTube-only
+  noise (feat./prod./dir. credits, official video/audio/lyric/visualizer
+  labels, quality labels, remaster/reissue/anniversary/deluxe/special/limited/
+  bonus/explicit/clean/radio-edit/single-version labels), and a leading artist
+  prefix matching a credited artist or their comma-joined combination is
+  stripped. Components are NFKC-normalized, sanitized of invalid/control
+  characters, whitespace/underscore-collapsed, stripped of leading/trailing
+  spaces/dots, Windows-reserved names escaped, and UTF-8 byte-bounded with
+  suffix room reserved; non-noise parentheses are preserved.
+- Tag fields: `title`, `artist` (multi), `album`, `albumartist`, `date`,
+  `tracknumber`, `discnumber`, `genre` (multi), `comment` (source URL),
+  `description`; `youtube_id`, `youtube_channel_id`, `youtube_playlist_id`,
+  `youtube_view_count`, `youtube_like_count`; `mb_recording_id`,
+  `mb_release_id`, `mb_artist_ids` (comma-joined), `isrc`, `label`,
+  `catalog_number`; artwork as FLAC `metadata_block_picture` (front cover,
+  verified real MIME type).
+- Metadata precedence is one pure policy: YouTube title/artists are
+  authoritative and never overwritten; source album/date are preserved when
+  present; MusicBrainz fills missing album/date only from a release selected by
+  the deterministic release policy (album alignment, official status, `XW`
+  before `US`, release-event ISO countries, earliest date, release id).
+  Recording id, ISRC, artist IDs and recording genres come from a confident
+  selected recording (title/artist/album similarity + MB relevance, threshold
+  default 82, stricter title-only gate when no real artist); release id/label/
+  catalog/album/year are applied only when the release is aligned. Genres fall
+  back to the selected recording's chosen release group's popular tags only
+  when recording genres are absent. Provenance (`youtube`/`musicbrainz`/
+  `fallback`/`missing`) is recorded per field.
+- Artwork: Cover Art Archive `front-500` when a release id was applied; network
+  errors, invalid content type or non-image bytes fall back to the YouTube
+  thumbnail. YouTube thumbnails are center-cropped square JPEGs. Artwork
+  source is recorded in `local_files.artwork_source`.
+
+## Navidrome control job
+
+`ytm-sync control` authenticates with Subsonic token auth
+(`md5(password + salt)` plus `u/t/s/v/c/f=json`), using HTTP timeouts and strict
+envelope validation: HTTP 200 with `status != "ok"` is an error, not success.
+
+### `spoticheck`
+
+When `spoticheck` has entries, ytm-sync validates roots, durably records one
+coalesced sync request per root, and runs one triggered sync pass. Entries are
+only cleared **after** the sync pass completes successfully — removal uses each
+entry's actual server identity from a fresh snapshot (song id, with
+occurrence-ordinal disambiguation; `playlistEntryId` when a server supplies it),
+never "remove index 0" repeatedly. A failed or root-failed sync leaves the
+entries in place for the next control run. `--forcesync` with a non-empty
+`spoticheck` still produces exactly one sync execution; `--forcesync` alone
+queues a request and runs immediately. If another sync/control job holds the
+root lock, the worker does not start a duplicate pass; queued requests are
+consumed at the end of a completed pass (including requests arriving during
+the pass). A control job that is already running is skipped via a separate
+`control.lock`.
+
+### `del`
+
+For each entry, in this order:
+
+1. Map the reported path with `NAVI_PATH_MAP`; reject unmapped, traversal,
+   symlinked, non-regular or non-audio targets. The local file must exist; a
+   missing target is reported as a failure and its playlist entry is left
+   untouched.
+2. Resolve the YouTube video ID from the embedded tag (preferred) or the state
+   path mapping (legacy migration runs first if needed). Unknown IDs fail safe
+   without mutating anything.
+3. Durably record a pending-delete intent in the root's state.
+4. Fetch a fresh `del` snapshot, locate the target by identity/occurrence, and
+   call `updatePlaylist` with only that index. Validate HTTP + Subsonic
+   envelope. A failed API removal leaves the file and tombstone untouched and
+   is retried on the next control run.
+5. Only after the API acknowledges removal: durably tombstone the video, then
+   atomically move the local file to `<root>/.ytm-sync/trash/` (never
+   overwriting; symlinks rejected). If quarantine fails, the tombstone remains
+   and the pending cleanup is retried by later control runs; the track is never
+   resurrected. A cleanup-stage file that is already gone is reported as
+   already missing.
+6. Regenerate that root's playlists from stored snapshots so tombstoned tracks
+   disappear. Send an ntfy `Deleted Songs` report with the count and deleted
+   library-relative paths, noting failures. Notification failure does not
+   affect deletion.
+
+Duplicate identical playlist entries are each removed by occurrence; the
+physical file is quarantined once. Missing-file and API-failure entries never
+shift removals onto the wrong entry. Pending intents are resumed on the next
+control run even if they are no longer in `del`.
+
+## Verification and limits
+
+Run the offline suite (no YouTube/MusicBrainz/Navidrome/ntfy/rsgain calls;
+local ffmpeg is used for real Opus fixtures where available):
+
+```bash
+.venv/Scripts/python.exe -m pytest          # Windows
+.venv/bin/python -m pytest                  # Linux/macOS
+```
+
+The suite covers pure naming/metadata/release policy/failure/state-machine
+behaviour, the SQLite state store and constraints, filesystem guard/audit hook,
+atomic publish/collision/recovery, yt-dlp option/parse/error/cookie-read-only
+handling, Subsonic envelope/auth/identity removal, ntfy/rsgain, legacy
+migration, playlist output/diffs, inventory, read-only tree immutability, and
+fake end-to-end sync/control scenarios.
+
+Verified live on the development host against the supplied unlisted test
+playlist, real YouTube/yt-dlp, real MusicBrainz/Cover Art Archive and a real
+Navidrome (guest, GET-only):
+
+- read-only flat inspection of the supplied playlist (8 entries, Unicode
+  titles) → planned `would_download` entries, header-only playlist would-write,
+  tree byte/mtime-identical before/after;
+- read-only `control` against real Navidrome → exit 0, no file changes, no
+  playlist mutation;
+- inventory on a legacy-shaped library → old-vs-new plan, no writes;
+- writable one-track sync (in a temporary root, not the real library):
+  yt-dlp resolved/downloaded `bestaudio` in one pass, ffmpeg encoded Opus
+  (96 s, ~3.4 MB), the YouTube thumbnail was center-cropped and embedded as
+  JPEG, tags read back through mutagen included all available core/provenance
+  fields, the destination and state were committed, staging was cleaned, the
+  session log was written and the ntfy attempt was reported (not configured);
+  a second pass skipped the ready track with no download and no notification,
+  and rotated `current.log` → `last.log`;
+- transient retry on a live HTTP 403: first download attempt failed as
+  transient, backoff was applied, the second attempt succeeded and the run
+  exited 0;
+- MusicBrainz-enabled live sync: recording/release/ISRC/artist ids were matched,
+  tags were written, and the Cover Art Archive front cover (JPEG) was embedded
+  and recorded as `artwork_source=cover_art_archive`;
+- deletion flow with a real tagged Opus in a temporary root and a stateful fake
+  Subsonic: the Navidrome entry was removed by identity, the file moved to
+  `.ytm-sync/trash`, the item tombstoned, the playlist regenerated without the
+  track, and the `Deleted Songs` notification formatted.
+
+Not verified live here: actual `rsgain` execution (the binary is not installed
+on the Windows development host; tests use a fake executable), and a real
+Navidrome `del`/`spoticheck` mutation (deliberately not exercised against the
+host's production playlists; unit/integration tests use real HTTP/JSON shapes
+and stateful fakes).
+
+### Migration notes / intentional differences from the legacy scripts
+
+- `downloaded.txt` is imported once into SQLite and never modified again.
+  Backups of the pruned text archive are obsolete; missing entries become a
+  repair state instead of being silently forgotten.
+- Bare legacy IDs remain valid skips (no path, never downloaded again); use an
+  explicit `requeue` only if you intentionally want to resubscribe one.
+- A missing local file is repaired rather than forgotten; a `del` tombstone is
+  permanent until explicit `requeue`, even while the video remains in a
+  subscribed source or is re-added later.
+- Deletion is quarantined under `.ytm-sync/trash/` (not immediately unlinked),
+  removed only after Navidrome acknowledges the entry removal. Missing files
+  are conservative failures and are never removed from Navidrome nor deleted.
+- Legacy unused scripts (`fuzzy_dupes`, `get_dupes`, Spotify placeholder) were
+  dropped; `eyed3` and duplicate scanning are no longer dependencies.

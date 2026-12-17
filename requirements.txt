@@ -1,3 +1,6 @@
+# Runtime dependencies (canonical list: pyproject.toml; keep in sync).
+# Docker installs the project from pyproject.toml. For local development:
+#   pip install -e ".[dev]"
 # Core downloader
 yt-dlp[default]                 # [default] pulls in yt-dlp-ejs (EJS challenge scripts)
 bgutil-ytdlp-pot-provider       # PO token plugin — talks to the bgutil HTTP server

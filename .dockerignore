@@ -1,0 +1,15 @@
+.git
+.gitignore
+.env
+.venv
+.pytest_cache
+.pytest_tmp
+pytest-of-*
+__pycache__
+*.pyc
+*.egg-info
+tests
+py
+docs
+forcron*.sh
+REWRITE_REQUIREMENTS.md

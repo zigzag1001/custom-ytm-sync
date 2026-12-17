@@ -1,3 +1,8 @@
 .env
 tinker/
 __pycache__/
+.venv/
+.pytest_tmp/
+pytest-of-*/
+*.egg-info/
+.pytest_cache/

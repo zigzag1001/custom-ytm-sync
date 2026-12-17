@@ -3,8 +3,8 @@ services:
     build: ./
     env_file: .env
     volumes:
-      - ./py:/app
-      - ./.env:/app/.env
+      - ./src:/app/src:ro
+      - ./.env:/app/.env:ro
       - /mnt/omv/storage/music/audio/org/:/music
       - /mnt/omv/storage/users/emma/music/:/emma_music
     depends_on:
@@ -12,7 +12,7 @@ services:
     networks:
       - caddy_network
     user: "1000:1000"
-    command: python subsonic_reqs.py
+    command: ["ytm-sync", "control"]
 networks:
   caddy_network:
     external: true
