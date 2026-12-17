@@ -55,6 +55,7 @@ from ..models import (
     SourceListing,
     SourceRecord,
 )
+from ..state_paths import state_db_path
 from ..timeutil import format_local_timestamp, to_iso, utc_now
 from . import maintenance as maintenance_service
 from . import playlists as playlists_service
@@ -900,7 +901,7 @@ def _process_root_locked(
             result.planned_writes.append(
                 PlannedWrite(
                     "state",
-                    ".ytm-sync/state.sqlite3",
+                    str(state_db_path(root, settings.state_dir)),
                     action,
                     f"preview only; legacy entries={len(migration.entries)}",
                 )
@@ -1505,13 +1506,18 @@ def _run_root(
     store: StateStore | None = None
     try:
         if not settings.read_only:
-            lock = RootJobLock(root)
+            lock = RootJobLock(root, state_dir=settings.state_dir)
             if not lock.acquire():
                 result.skipped_reason = "another sync or control job is running for this root"
                 result.exit_code = 0
                 result.finished_at = clock()
                 return result
-        store = StateStore.open(root, read_only=settings.read_only, clock=clock)
+        store = StateStore.open(
+            root,
+            read_only=settings.read_only,
+            clock=clock,
+            state_dir=settings.state_dir,
+        )
         if trigger_only and store.count_pending_sync_requests() == 0:
             result.skipped_reason = "no pending sync request"
             result.exit_code = 0

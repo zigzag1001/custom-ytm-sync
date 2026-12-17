@@ -79,6 +79,10 @@ def test_one_compose_file_defines_provider_and_single_worker(repo_root: Path) ->
     build = worker.get("build")
     assert isinstance(build, dict) and build.get("context") == "./"
     assert worker.get("env_file") == ".env"
+    # State DB + locks live on a local named volume, never on the music mounts.
+    environment = worker.get("environment", {})
+    assert isinstance(environment, dict)
+    assert environment.get("YTM_SYNC_STATE_DIR") == "/var/lib/ytm-sync"
     assert "bgutil-provider" in _depends_on_names(worker)
     assert "caddy_network" in _service_networks(worker)
     # The image ENTRYPOINT is the ytm-sync console script; the service command is
@@ -88,12 +92,20 @@ def test_one_compose_file_defines_provider_and_single_worker(repo_root: Path) ->
     volumes = [str(v) for v in worker.get("volumes", [])]
     assert "./src:/app/src:ro" in volumes
     assert "./.env:/app/.env:ro" in volumes
+    assert "ytm-sync-state:/var/lib/ytm-sync" in volumes
     assert any(":/music" in v for v in volumes)
     assert any(":/emma_music" in v for v in volumes)
 
     networks = data.get("networks", {})
     assert "caddy_network" in networks
     assert networks["caddy_network"].get("external") is True
+    named_volumes = data.get("volumes", {})
+    assert isinstance(named_volumes, dict)
+    assert "ytm-sync-state" in named_volumes
+    # The named state volume must not accidentally be declared external-only or
+    # bound to a library path; Compose manages it on the local Docker filesystem.
+    state_volume = named_volumes["ytm-sync-state"] or {}
+    assert not state_volume.get("external")
 
     # No second worker/service variant (e.g. a separate cron service) exists.
     worker_like = [
@@ -137,6 +149,7 @@ def test_compose_and_docs_have_no_references_to_removed_cron_overlays(repo_root:
     env_example = _read(repo_root, ".env.example")
     assert "YTM_SYNC_REPLAYGAIN_MODE" in env_example
     assert "YTM_SYNC_REPLAYGAIN_BATCH_SIZE" in env_example
+    assert "YTM_SYNC_STATE_DIR" in env_example
 
 
 # ---------------------------------------------------------------------------
@@ -194,6 +207,11 @@ def test_dockerfile_and_readme_keep_one_worker_image_with_sync_and_control_comma
     assert 'CMD ["sync"]' in dockerfile
     assert "rsgain" in dockerfile
     assert "USER 1000:1000" in dockerfile
+    # State lives on a local volume owned by the worker user; the image
+    # pre-creates the directory so an empty named volume inherits ownership.
+    assert "RUN install -d -o ytm -g ytm -m 0750 /var/lib/ytm-sync" in dockerfile
+    assert "YTM_SYNC_STATE_DIR=/var/lib/ytm-sync" in dockerfile
+    assert 'VOLUME ["/music", "/var/lib/ytm-sync"]' in dockerfile
     assert "docker compose run --rm ytm-sync sync" in dockerfile
     assert "docker compose run --rm ytm-sync control" in dockerfile
     # The worker image is built for both commands; no per-job cron image/entry.

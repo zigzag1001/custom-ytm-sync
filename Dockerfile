@@ -33,6 +33,13 @@ RUN curl -fsSL https://deno.land/install.sh | DENO_INSTALL=/usr/local sh
 RUN groupadd --gid 1000 ytm \
     && useradd --uid 1000 --gid 1000 --create-home --home-dir /home/ytm --shell /usr/sbin/nologin ytm
 
+# SQLite state + advisory locks live on a local, persistent directory by
+# default (Compose mounts the named volume ytm-sync-state here).  Keeping
+# state.sqlite3 off the library mount avoids SQLite WAL/locking failures on
+# SMB/NFS/mergerfs/FUSE-backed music storage.  Pre-create it owned by the
+# worker so an empty named volume inherits the right ownership.
+RUN install -d -o ytm -g ytm -m 0750 /var/lib/ytm-sync
+
 # ---------------------------------------------------------------------------
 # Application + Python dependencies (declared in pyproject.toml)
 # ---------------------------------------------------------------------------
@@ -46,12 +53,13 @@ RUN pip install --no-cache-dir .
 ENV PYTHONPATH=/app/src \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    HOME=/home/ytm
+    HOME=/home/ytm \
+    YTM_SYNC_STATE_DIR=/var/lib/ytm-sync
 
 # ---------------------------------------------------------------------------
 # Runtime
 # ---------------------------------------------------------------------------
-VOLUME ["/music"]
+VOLUME ["/music", "/var/lib/ytm-sync"]
 USER 1000:1000
 
 # The console script is the entrypoint so a single Compose service can be run

@@ -20,11 +20,16 @@ services:
     build:
       context: ./
     env_file: .env
+    environment:
+      # State DB + lock files stay on a local Docker volume, not on the
+      # SMB/NFS/mergerfs music mounts (SQLite WAL cannot lock reliably there).
+      YTM_SYNC_STATE_DIR: /var/lib/ytm-sync
     volumes:
       - ./src:/app/src:ro
       - ./.env:/app/.env:ro
       - /mnt/omv/storage/music/audio/org/:/music
       - /mnt/omv/storage/users/emma/music/:/emma_music
+      - ytm-sync-state:/var/lib/ytm-sync
     depends_on:
       - bgutil-provider
     networks:
@@ -38,3 +43,6 @@ services:
 networks:
   caddy_network:
     external: true
+
+volumes:
+  ytm-sync-state:

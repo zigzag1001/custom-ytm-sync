@@ -76,7 +76,6 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
-from ..adapters.fs import CONTROL_DIR
 from ..adapters.legacy import (
     ARCHIVE_FILENAME,
     LEGACY_IMPORTED_META_KEY,
@@ -98,11 +97,12 @@ from ..adapters.legacy import (
     parse_downloaded_txt,
     resolve_under_root,
 )
-from ..adapters.state import STATE_DB_FILENAME, StateStore
+from ..adapters.state import StateStore
 from ..config import Settings
 from ..domain.state_machine import PlannedAction, plan_track
 from ..errors import LegacyArchiveError, StateError
 from ..exit_codes import EXIT_OK, EXIT_ROOT_FAILURE
+from ..state_paths import state_db_path
 from ..models import (
     ARTWORK_SOURCE_NONE,
     AUDIO_EXTENSIONS,
@@ -1066,7 +1066,7 @@ def _build_root_inventory(
 ) -> RootInventory:
     root_path = Path(root)
     archive_path = root_path / ARCHIVE_FILENAME
-    state_path = root_path / CONTROL_DIR / STATE_DB_FILENAME
+    state_path = state_db_path(root_path, settings.state_dir)
 
     if not root_path.exists():
         return _error_root(
@@ -1112,7 +1112,12 @@ def _build_root_inventory(
     for line in archive.malformed:
         warnings.append(f"downloaded.txt line {line.line_no}: malformed record ({line.reason})")
 
-    with StateStore.open(root_path, read_only=True, clock=clock) as store:
+    with StateStore.open(
+        root_path,
+        read_only=True,
+        clock=clock,
+        state_dir=settings.state_dir,
+    ) as store:
         used_existing_state = not store.is_new
         existing_meta = store.get_meta(LEGACY_IMPORTED_META_KEY)
         simulated_migration = False
@@ -1473,7 +1478,7 @@ def build_inventory(
             )
         except Exception as exc:
             archive_path = root_path / ARCHIVE_FILENAME
-            state_path = root_path / CONTROL_DIR / STATE_DB_FILENAME
+            state_path = state_db_path(root_path, settings.state_dir)
             if isinstance(exc, (StateError, LegacyArchiveError, OSError)):
                 message = str(exc) or type(exc).__name__
             else:

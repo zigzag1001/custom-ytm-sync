@@ -59,6 +59,7 @@ from ..models import (
     WorkKind,
     WorkStatus,
 )
+from ..state_paths import state_db_path
 from ..timeutil import to_iso, utc_now
 from . import playlists as playlists_service
 from .reporting import (
@@ -437,7 +438,7 @@ def _process_root_deletions(
     store: StateStore | None = None
     control_failed = False
     try:
-        lock = RootJobLock(root)
+        lock = RootJobLock(root, state_dir=settings.state_dir)
         if not lock.acquire():
             message = "root job lock is busy (sync or another control job is running); deletion deferred"
             for cand in candidates:
@@ -462,7 +463,12 @@ def _process_root_deletions(
                     f"{root}: pending deletion cleanup was not checked because the root is busy; it will be retried next control run"
                 )
             return
-        store = StateStore.open(root, read_only=False, clock=clock)
+        store = StateStore.open(
+            root,
+            read_only=False,
+            clock=clock,
+            state_dir=settings.state_dir,
+        )
         gate = WriteGate(read_only=False, root=root)
         # A control job may be the first command run against a legacy library.
         # Import downloaded.txt into state (never modifying the text archive)
@@ -946,7 +952,12 @@ def _queue_sync_requests(
             continue
         store: StateStore | None = None
         try:
-            store = StateStore.open(root, read_only=False, clock=clock)
+            store = StateStore.open(
+                root,
+                read_only=False,
+                clock=clock,
+                state_dir=settings.state_dir,
+            )
             store.request_sync(requested_by=requested_by, now=clock())
             queued.append(root)
         except Exception as exc:
@@ -1163,7 +1174,11 @@ def _run_control_inner(
     control_lock: RootJobLock | None = None
     if existing_roots:
         try:
-            control_lock = RootJobLock(existing_roots[0], name="control")
+            control_lock = RootJobLock(
+                existing_roots[0],
+                name="control",
+                state_dir=settings.state_dir,
+            )
             if not control_lock.acquire():
                 result.skipped_reason = "another control job is already running"
                 result.notes.append(result.skipped_reason)
@@ -1260,7 +1275,7 @@ def _run_control_inner(
         seen_root_keys: set[str] = set()
         for root in settings.roots:
             key = os.path.normcase(str(root))
-            state_db = root / ".ytm-sync" / "state.sqlite3"
+            state_db = state_db_path(root, settings.state_dir)
             has_candidates = key in candidates_by_root
             has_pending_db = root.exists() and root.is_dir() and state_db.exists()
             if (has_candidates or has_pending_db) and key not in seen_root_keys:

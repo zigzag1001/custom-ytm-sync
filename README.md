@@ -110,8 +110,9 @@ ytm-sync --read-only control --forcesync
 Compare the inventory with previous `current.log`/`last.log` and the old
 `downloaded.txt`. When satisfied, run one writable pass on the real library
 (ideally with a backup): the legacy archive is imported into
-`<root>/.ytm-sync/state.sqlite3` automatically and `downloaded.txt` is left
-untouched on disk.
+the state database (`<root>/.ytm-sync/state.sqlite3`, or the relocated
+`YTM_SYNC_STATE_DIR` location described below) automatically and
+`downloaded.txt` is left untouched on disk.
 
 ## Install
 
@@ -146,6 +147,13 @@ dependency of `run`). The worker runs as UID/GID `1000:1000`, mounts
 `./src`/`.env` and the music libraries, and uses the shared external
 `caddy_network`. See the Compose file for the host mount paths.
 
+The worker also mounts the named volume **`ytm-sync-state`** at
+`/var/lib/ytm-sync` and sets `YTM_SYNC_STATE_DIR=/var/lib/ytm-sync`: each
+root's SQLite state and job locks live on that local Docker volume, **not** on
+the music bind mounts. This avoids `database is locked` failures caused by
+SQLite WAL on SMB/NFS/mergerfs/FUSE-backed storage. Logs, run records,
+playlists, staging and trash remain under the library roots.
+
 For host cron, [`forcron.sh`](forcron.sh) takes the job name as its argument:
 
 ```cron
@@ -153,6 +161,62 @@ For host cron, [`forcron.sh`](forcron.sh) takes the job name as its argument:
 15 * * * * /home/debian/mele_config/containers/custom-ytm-sync/forcron.sh sync
 */5 * * * * /home/debian/mele_config/containers/custom-ytm-sync/forcron.sh control
 ```
+
+### State database location and `database is locked`
+
+By default (bare-metal runs) a root keeps its state at
+`<root>/.ytm-sync/state.sqlite3` and advisory locks at
+`<root>/.ytm-sync/locks/`. Set `YTM_SYNC_STATE_DIR` to a directory on a local
+filesystem to relocate both:
+
+```text
+<state_dir>/<root-key>/state.sqlite3
+<state_dir>/<root-key>/locks/{job,control}.lock
+```
+
+`<root-key>` is the first 16 hex characters of the SHA-256 of the root's
+resolved, case-normalized absolute path. The Docker image defaults
+`YTM_SYNC_STATE_DIR` to `/var/lib/ytm-sync`, the Compose file mounts the
+`ytm-sync-state` named volume there, and the directory is pre-created owned by
+the worker UID. `sync`, `control`, `inventory` and `requeue` all honour
+`YTM_SYNC_STATE_DIR`; use the same value (or the same Compose stack) for every
+command so they see the same database and locks. Library roots, logs, run
+records, playlists, staging and trash stay in the library. Read-only commands
+never create the state directory or database.
+
+**If a writable run fails with** `StateError: cannot initialise state
+database ... database is locked` (the message now names the step, e.g.
+`while trying to enable WAL journal mode`, and includes this hint):
+
+1. **Another process holds the database.** Make sure no other `ytm-sync sync`,
+   `control` or `requeue` is running (`docker ps`, `ps aux | grep ytm-sync`).
+   Overlapping runs are normally excluded by the root job lock, but a stale
+   lock from a live process on an unreliable filesystem or an external SQLite
+   client can still hold the DB.
+2. **The filesystem does not support SQLite WAL/locking.** This is common when
+   the state DB sits on SMB/NFS, mergerfs/FUSE, or some bind/overlay mounts.
+   Move state and locks to a local disk:
+   - **Docker/Compose:** pull this version, rebuild (`docker compose build
+     ytm-sync`) and run via Compose. The new `ytm-sync-state` named volume and
+     `YTM_SYNC_STATE_DIR=/var/lib/ytm-sync` are applied automatically.
+   - **Bare metal:** `YTM_SYNC_STATE_DIR=/var/lib/ytm-sync` (a writable local
+     directory owned by the run user).
+   Then retry the writable run.
+3. A failed first attempt may have left an empty/locked
+   `<root>/.ytm-sync/state.sqlite3` and `locks/` on the library mount. Once no
+   `ytm-sync` process is running and the relocated state is in use, those old
+   root-local files are ignored and can be removed manually; they contain no
+   history because initialisation failed.
+
+The rewrite's first live attempt hit exactly this error on `/music` and
+`/emma_music`; the Compose named-state-volume setup above is the fix. If you
+already have a **working** root-local state database from an earlier run and
+switch to a relocated state directory, stop all jobs and move/copy each
+`<root>/.ytm-sync/state.sqlite3` (idle, no non-empty `-wal`) to
+`<state_dir>/<root-key>/state.sqlite3` before the next run; otherwise the
+relocated location starts as new state and re-imports legacy `downloaded.txt`
+only (losing tombstones/failure history). Root keys can be printed with
+`docker compose run --rm --entrypoint python ytm-sync -c "from ytm_sync.state_paths import root_key; print(root_key('/music'))"`.
 
 ## Commands
 
@@ -196,8 +260,13 @@ preserved: `OUTPUT_DIRS`, `MUSICBRAINZ_CONTACT`, `YTDL_NO_MUSICBRAINZ`,
 Key settings:
 
 - `OUTPUT_DIRS`: ordered whitespace-separated library roots. Each root owns
-  `<root>/.ytm-sync/state.sqlite3`, logs (`current.log`, `last.log`), playlists
+  its state DB and locks (under `<root>/.ytm-sync/` by default, or relocated by
+  `YTM_SYNC_STATE_DIR`), logs (`current.log`, `last.log`), playlists
   (`playlists/`), optional `urls.txt`, staging/work, trash and run records.
+- `YTM_SYNC_STATE_DIR`: optional local directory to hold per-root
+  `state.sqlite3` and advisory locks instead of `<root>/.ytm-sync/`; see
+  [State database location and `database is locked`](#state-database-location-and-database-is-locked).
+  Compose sets it to `/var/lib/ytm-sync` on the `ytm-sync-state` named volume.
 - `urls.txt` per root: one URL per line; blank lines and lines starting with `#`
   are ignored. A root without `urls.txt` skips downloads but still runs
   reconciliation, playlist regeneration, ReplayGain and integrity checks.
@@ -237,7 +306,8 @@ substring-redacted to avoid mangling ordinary words).
 ## What a sync pass does
 
 For each configured root, under an exclusive advisory root lock
-(`.ytm-sync/locks/job.lock`; non-blocking so overlapping runs never duplicate
+(`<state-dir>/<root-key>/locks/job.lock`, or `.ytm-sync/locks/job.lock` in the
+default self-contained layout; non-blocking so overlapping runs never duplicate
 work):
 
 1. **Open state** and import legacy `downloaded.txt` once if not yet imported.
@@ -618,6 +688,20 @@ Navidrome (guest, GET-only):
   `fast` (zero calls) and then detected immediately with
   `YTM_SYNC_REPLAYGAIN_DISCOVERY=safe`, which force-rescanned only that file
   without `-S` and rewrote its ReplayGain tags.
+- relocated state on the Docker named volume (the fix for the live
+  `database is locked` first run): a fresh container using the worker image's
+  default `YTM_SYNC_STATE_DIR=/var/lib/ytm-sync` with a named volume there
+  completed a writable run on a real Opus in a bind-mounted library. The
+  relocated volume contained `<key>/state.sqlite3` and `<key>/locks/job.lock`
+  owned by `ytm:ytm`, while `<library>/.ytm-sync/` contained only `runs/` and
+  no state DB or locks. A second, fresh container running read-only `sync`
+  read the relocated ledger (`ReplayGain up to date`), reported planned
+  log/run writes, made zero rsgain calls, and left all 7 tree entries
+  identical (SHA-256/size/mtime). A fresh container running `inventory`
+  reported `state: existing state database (in-memory snapshot)` from the
+  relocated volume. The actual SMB/NFS/mergerfs `database is locked` condition
+  from the live host was not reproduced in this environment; the lock
+  diagnostic hint and relocation mechanism were exercised as above.
 
 Not verified live here: a real Navidrome `del`/`spoticheck` mutation
 (deliberately not exercised against the host's production playlists;
@@ -638,6 +722,19 @@ environment; Docker/rsgain checks used a temporary mounted root).
   on the next writable run (the `replaygain_files` ledger is added; all prior
   data is preserved). Read-only runs of a v1 DB upgrade only their in-memory
   snapshot and leave the on-disk v1 file untouched until a writable run.
+- **State location / Docker volume:** the Compose worker now keeps SQLite
+  state and locks on the `ytm-sync-state` named volume at
+  `/var/lib/ytm-sync` (and the image defaults `YTM_SYNC_STATE_DIR` there), not
+  on the library mounts. On a fresh deployment, or after the first failed
+  initialisation described above, the first writable run creates state there
+  and imports legacy `downloaded.txt`; root-local `.ytm-sync/state.sqlite3`
+  files from failed attempts are ignored. `docker compose down` keeps the
+  volume; `docker compose down -v` deletes it (including tombstones/failure
+  history), so back it up or avoid `-v`. Bare-metal runs keep the old
+  `<root>/.ytm-sync/` location unless `YTM_SYNC_STATE_DIR` is set. If an
+  earlier run already has a working root-local DB and you switch locations,
+  copy it into `<state_dir>/<root-key>/` first (see the state-location
+  section above).
 - **ReplayGain:** the default is now incremental. The first pass after upgrading
   establishes the ledger by passing existing audio to rsgain with `-S` (files
   already carrying ReplayGain are skipped by rsgain; untagged files are tagged);

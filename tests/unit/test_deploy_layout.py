@@ -24,6 +24,7 @@ def test_single_compose_file_defines_provider_and_worker_services() -> None:
     assert worker["env_file"] == ".env"
     assert worker["depends_on"] == ["bgutil-provider"]
     assert worker["user"] == "1000:1000"
+    assert worker["environment"]["YTM_SYNC_STATE_DIR"] == "/var/lib/ytm-sync"
     assert worker["restart"] == "no"
     # One service, invoked with different subcommands; no per-job copies.
     # The image ENTRYPOINT is `ytm-sync`, so overriding command with
@@ -36,6 +37,8 @@ def test_single_compose_file_defines_provider_and_worker_services() -> None:
     assert "./.env:/app/.env:ro" in volumes
     assert any(v.endswith(":/music") for v in volumes)
     assert any(v.endswith(":/emma_music") for v in volumes)
+    assert "ytm-sync-state:/var/lib/ytm-sync" in volumes
+    assert data["volumes"] == {"ytm-sync-state": None}
 
 
 def test_per_job_compose_overlays_and_duplicate_cron_helpers_are_gone() -> None:
@@ -66,6 +69,9 @@ def test_dockerfile_runs_as_uid_1000_and_uses_the_package_entrypoint() -> None:
     assert "USER 1000:1000" in text
     assert "PYTHONDONTWRITEBYTECODE=1" in text
     assert "PYTHONPATH=/app/src" in text
+    assert "YTM_SYNC_STATE_DIR=/var/lib/ytm-sync" in text
+    assert "/var/lib/ytm-sync" in text
+    assert 'VOLUME ["/music", "/var/lib/ytm-sync"]' in text
     assert "pip install --no-cache-dir ." in text
     assert 'ENTRYPOINT ["ytm-sync"]' in text
     assert 'CMD ["sync"]' in text
@@ -80,6 +86,7 @@ def test_env_example_documents_read_only_and_incremental_replaygain() -> None:
     assert "YTM_SYNC_REPLAYGAIN_BATCH_SIZE = 50" in text
     assert "YTM_SYNC_REPLAYGAIN_DISCOVERY = fast" in text
     assert "YTM_SYNC_REPLAYGAIN_AUDIT_HOURS = 24" in text
+    assert "YTM_SYNC_STATE_DIR = /var/lib/ytm-sync" in text
     assert "NAVI_PATH_MAP" in text
 
 

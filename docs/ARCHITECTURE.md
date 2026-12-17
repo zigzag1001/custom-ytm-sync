@@ -21,7 +21,8 @@ src/ytm_sync/
     state_machine.py   allowed transitions, planning decisions, retry backoff
   adapters/
     fs.py              WriteGate, atomic/no-clobber file helpers, ReadOnlyAuditGuard
-    state.py           SQLite StateStore (per-root .ytm-sync/state.sqlite3)
+    state.py           SQLite StateStore (per-root state.sqlite3; relocatable)
+  state_paths.py       per-root DB/lock layout: default .ytm-sync/ or YTM_SYNC_STATE_DIR/<root-key>/
     legacy.py          read-only downloaded.txt parser
     ytmusic.py         yt-dlp flat inspection + single-pass download (staging)
     audio.py           ffmpeg Opus encode, mutagen tag/read/validate
@@ -277,8 +278,8 @@ count starts at 1.
 
 ### state.py
 
-`StateStore.open(root, *, read_only=False, clock=utc_now) -> StateStore` (or
-`StateStore(root, read_only=..., clock=...)`); context manager; attributes
+`StateStore.open(root, *, read_only=False, clock=utc_now, state_dir=None) -> StateStore` (or
+`StateStore(root, read_only=..., clock=..., state_dir=...)`); context manager; attributes
 `root`, `read_only`, `in_memory`, `is_new`, `writable`, `library_id="default"`.
 Read-write creates `<root>/.ytm-sync/state.sqlite3` with WAL, foreign keys,
 busy_timeout, versioned schema migrations, and closes with a WAL checkpoint so
@@ -292,6 +293,24 @@ source, verify schema version; if the copied DB is an older supported schema
 in-memory copy only** before validation; `is_new=False` and `legacy_imported`
 comes from the copied meta.  Newer-than-supported schemas are rejected.  With
 no/empty DB: fresh `:memory:` + schema, `is_new=True`.  Schema version is 2.
+
+**Relocatable state (`YTM_SYNC_STATE_DIR` / `Settings.state_dir`).**  By
+default the DB is `<root>/.ytm-sync/state.sqlite3` and advisory locks are
+`<root>/.ytm-sync/locks/{job,control}.lock`.  When `state_dir` is set,
+`state_paths.py` maps each root to `<state_dir>/<root-key>/state.sqlite3` and
+`.../locks/`, where `<root-key>` is the first 16 hex chars of SHA-256 of the
+case-normalized resolved root path.  The library root, logs, runs, playlists,
+staging and trash stay in the library.  `sync`, `control`, `inventory` and
+`requeue` pass `settings.state_dir` to `StateStore.open` and `RootJobLock`;
+inventory reports the relocated `state_path`/`state_existed_on_disk`, and
+control's pending-cleanup root scan checks the relocated DB.  Read-only opens
+of a missing relocated DB stay in-memory and create nothing.  WAL-init
+SQLite errors report the step (e.g. `while trying to enable WAL journal mode`)
+plus an actionable `database is locked` hint covering concurrent processes and
+filesystems without SQLite WAL/locking support.  Docker/Compose mounts the
+`ytm-sync-state` named volume at `/var/lib/ytm-sync` and sets
+`YTM_SYNC_STATE_DIR` there; the image pre-creates that directory owned by UID
+1000.
 
 Tables (all timestamps ISO UTC text, nullable fields explicit; FKs ON):
 

@@ -231,6 +231,11 @@ class ToolSettings:
 class Settings:
     roots: tuple[Path, ...]
     read_only: bool = False
+    #: When set, per-root SQLite state and lock files live under this local
+    #: directory instead of ``<root>/.ytm-sync`` (see state_paths.py).  Useful
+    #: when library roots are on SMB/NFS/mergerfs/FUSE mounts where SQLite WAL
+    #: cannot lock reliably.
+    state_dir: Path | None = None
     youtube: YouTubeSettings = field(default_factory=YouTubeSettings)
     musicbrainz: MusicBrainzSettings = field(default_factory=MusicBrainzSettings)
     ntfy: NtfySettings = field(default_factory=NtfySettings)
@@ -252,7 +257,8 @@ class Settings:
 
     def __repr__(self) -> str:
         return (
-            f"Settings(roots={self.roots!r}, read_only={self.read_only!r}, youtube={self.youtube!r}, "
+            f"Settings(roots={self.roots!r}, read_only={self.read_only!r}, state_dir={self.state_dir!r}, "
+            f"youtube={self.youtube!r}, "
             f"musicbrainz={self.musicbrainz!r}, ntfy={self.ntfy!r}, navidrome={self.navidrome!r}, "
             f"retry={self.retry!r}, tools={self.tools!r}, http_timeout={self.http_timeout!r})"
         )
@@ -365,6 +371,15 @@ def parse_settings(
     except ConfigError as exc:
         raise ConfigError(f"YTM_SYNC_READ_ONLY: {exc}") from exc
     read_only = bool(read_only_override or env_read_only)
+
+    raw_state_dir = _optional_text(source.get("YTM_SYNC_STATE_DIR"))
+    state_dir: Path | None = None
+    if raw_state_dir is not None:
+        if "\x00" in raw_state_dir:
+            raise ConfigError("YTM_SYNC_STATE_DIR contains a NUL byte")
+        state_dir = Path(os.path.expanduser(raw_state_dir)).resolve(strict=False)
+        if state_dir.exists() and not state_dir.is_dir():
+            raise ConfigError(f"YTM_SYNC_STATE_DIR is not a directory: {state_dir}")
 
     try:
         no_mb = parse_bool(source.get("YTDL_NO_MUSICBRAINZ"), default=False)
@@ -577,6 +592,7 @@ def parse_settings(
     return Settings(
         roots=root_tuple,
         read_only=read_only,
+        state_dir=state_dir,
         youtube=youtube,
         musicbrainz=musicbrainz,
         ntfy=ntfy,

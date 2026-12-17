@@ -109,7 +109,7 @@ def run_requeue(
         lock: RootJobLock | None = None
         store: StateStore | None = None
         try:
-            lock = RootJobLock(root)
+            lock = RootJobLock(root, state_dir=settings.state_dir)
             if not lock.acquire():
                 any_problem = True
                 message = "root job lock is busy (sync or control job is running)"
@@ -119,7 +119,12 @@ def run_requeue(
                         RequeueOutcome(str(root), video_id, "failed", message=message)
                     )
                 continue
-            store = StateStore.open(root, read_only=False, clock=clock)
+            store = StateStore.open(
+                root,
+                read_only=False,
+                clock=clock,
+                state_dir=settings.state_dir,
+            )
             for video_id in ids:
                 item = store.get_item(video_id)
                 if item is None:

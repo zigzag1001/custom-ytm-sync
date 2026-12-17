@@ -69,6 +69,7 @@ from ..models import (
     WorkKind,
     WorkStatus,
 )
+from ..state_paths import state_db_path
 from ..timeutil import ensure_utc, parse_iso, to_iso, utc_now
 from .fs import CONTROL_DIR, normalize_relative_path
 
@@ -552,8 +553,16 @@ def _replaygain_from_row(row: sqlite3.Row) -> ReplaygainRecord:
 class StateStore:
     """Per-root SQLite state store.  See module docstring for the model."""
 
-    def __init__(self, root: str | os.PathLike[str], *, read_only: bool = False, clock=utc_now) -> None:
+    def __init__(
+        self,
+        root: str | os.PathLike[str],
+        *,
+        read_only: bool = False,
+        clock=utc_now,
+        state_dir: str | os.PathLike[str] | None = None,
+    ) -> None:
         self.root: Path = Path(root)
+        self.state_dir: Path | None = Path(state_dir).expanduser() if state_dir is not None else None
         self.read_only: bool = bool(read_only)
         self.library_id: str = DEFAULT_LIBRARY_ID
         self._clock = clock
@@ -578,10 +587,17 @@ class StateStore:
 
     # -- construction --------------------------------------------------
     @classmethod
-    def open(cls, root: str | os.PathLike[str], *, read_only: bool = False, clock=utc_now) -> "StateStore":
+    def open(
+        cls,
+        root: str | os.PathLike[str],
+        *,
+        read_only: bool = False,
+        clock=utc_now,
+        state_dir: str | os.PathLike[str] | None = None,
+    ) -> "StateStore":
         """Open (and for read-write, create/migrate) the state store for *root*."""
 
-        return cls(root, read_only=read_only, clock=clock)
+        return cls(root, read_only=read_only, clock=clock, state_dir=state_dir)
 
     @property
     def db_path(self) -> Path | None:
@@ -765,7 +781,7 @@ class StateStore:
             raise
 
     def _open(self) -> None:
-        db_path = self.root / CONTROL_DIR / STATE_DB_FILENAME
+        db_path = state_db_path(self.root, self.state_dir)
         db_exists_nonempty = self._inspect_db_file(db_path)
         wal_nonempty = self._wal_nonempty(db_path)
 
@@ -878,29 +894,35 @@ class StateStore:
     def _open_readwrite(self, db_path: Path, db_exists_nonempty: bool) -> None:
         self.in_memory = False
         self._db_path = db_path
+        step = "create state directory"
         try:
             db_path.parent.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
             raise StateError(f"cannot create state directory {db_path.parent}: {exc}") from exc
         conn = self._connect_persistent(db_path)
         try:
+            step = "enable WAL journal mode"
             conn.execute("PRAGMA busy_timeout=5000")
             mode_row = conn.execute("PRAGMA journal_mode=WAL").fetchone()
             mode = str(mode_row[0]).lower() if mode_row is not None else ""
             if mode != "wal":
                 raise StateError(f"could not enable WAL journal mode for {db_path} (got {mode!r})")
+            step = "enable foreign keys"
             conn.execute("PRAGMA foreign_keys=ON")
             if int(conn.execute("PRAGMA foreign_keys").fetchone()[0]) != 1:
                 raise StateError(f"could not enable SQLite foreign keys for {db_path}")
+            step = "inspect schema"
             tables = self._table_names(conn)
             if "schema_migrations" not in tables:
                 if tables:
                     raise StateError(
                         f"not a ytm-sync state database (unexpected tables {sorted(tables)}): {db_path}"
                     )
+                step = "initialize schema"
                 self._apply_migrations(conn)
                 self.is_new = True
             else:
+                step = "validate schema"
                 versions = self._schema_versions(conn)
                 if not versions:
                     raise StateError(f"state database has no recorded schema version: {db_path}")
@@ -925,7 +947,20 @@ class StateStore:
                 conn.close()
             except sqlite3.Error:
                 pass
-            raise StateError(f"cannot initialise state database {db_path}: {exc}") from exc
+            message = f"cannot initialise state database {db_path} while trying to {step}: {exc}"
+            locked = "locked" in str(exc).lower() or "busy" in str(exc).lower()
+            if locked:
+                message += (
+                    ". The database or its -wal/-shm sidecars are held by another connection, "
+                    "or this filesystem does not support SQLite WAL/shared-memory locking "
+                    "(common on SMB/NFS, mergerfs/FUSE or some bind/overlay mounts). "
+                    "First make sure no other ytm-sync sync/control/requeue process is running. "
+                    "If it still fails, set YTM_SYNC_STATE_DIR to a directory on a local "
+                    "filesystem (the Compose deployment uses a named volume at "
+                    "/var/lib/ytm-sync) so state.sqlite3 and locks live outside the library mount, "
+                    "then retry."
+                )
+            raise StateError(message) from exc
         except BaseException:
             try:
                 conn.close()

@@ -11,19 +11,28 @@ import os
 from pathlib import Path
 
 from ..errors import LockError, ReadOnlyViolation
+from ..state_paths import lock_dir
 
 
 class RootJobLock:
     """Non-blocking (default) exclusive file lock scoped to one root and name."""
 
-    def __init__(self, root: Path, *, name: str = "job", read_only: bool = False) -> None:
+    def __init__(
+        self,
+        root: Path,
+        *,
+        name: str = "job",
+        read_only: bool = False,
+        state_dir: str | os.PathLike[str] | None = None,
+    ) -> None:
         if name not in {"job", "control"}:
             raise ValueError(f"unsupported lock name: {name!r}")
         if read_only:
             raise ReadOnlyViolation("locks must not be acquired in read-only mode")
         self.root = Path(root)
         self.name = name
-        self.lock_dir = self.root / ".ytm-sync" / "locks"
+        self.state_dir: Path | None = Path(state_dir).expanduser() if state_dir is not None else None
+        self.lock_dir = lock_dir(self.root, self.state_dir)
         self.path = self.lock_dir / f"{name}.lock"
         self._fd: int | None = None
         self._owned = False
